@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -10,6 +11,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+type Link struct {
+	Id        int64
+	LongURL   string
+	ExpiresAt *time.Time
+}
 type PostgresStore struct {
 	db *pgxpool.Pool
 }
@@ -41,17 +47,12 @@ func (pgStore *PostgresStore) CreateLink(ctx context.Context, longURL string) (s
 	return "", ErrCodeExhausted
 }
 
-type Link struct {
-	LongURL   string
-	ExpiresAt *time.Time
-}
-
 func (pgStore *PostgresStore) GetLink(ctx context.Context, shortCode string) (Link, error) {
 
 	var link Link
 
 	err := pgStore.db.QueryRow(ctx,
-		`SELECT long_url, expires_at FROM links WHERE short_code = $1 `, shortCode).Scan(&link.LongURL, &link.ExpiresAt)
+		`SELECT id, long_url, expires_at FROM links WHERE short_code = $1 `, shortCode).Scan(&link.Id, &link.LongURL, &link.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Link{}, ErrLinkNotFound
 	}
@@ -65,4 +66,16 @@ func (pgStore *PostgresStore) GetLink(ctx context.Context, shortCode string) (Li
 	}
 
 	return link, nil
+}
+
+func (pgStore *PostgresStore) RecordClick(ctx context.Context, click Click) error {
+	_, err := pgStore.db.Exec(ctx,
+		`INSERT INTO clicks (link_id, clicked_at, referrer, user_agent, ip_address)
+		 VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), $5)`,
+		click.LinkID, click.ClickedAt, click.Referrer, click.UserAgent, click.IPAddress,
+	)
+	if err != nil {
+		return fmt.Errorf("insert click: %w", err)
+	}
+	return nil
 }

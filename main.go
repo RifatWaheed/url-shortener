@@ -79,14 +79,19 @@ func run() error {
 
 	// =============================================================================//
 
+	pgStore := &PostgresStore{db: pool}
 	var cachedStore CachedStore
-	cachedStore.LinkStore = &PostgresStore{db: pool}
+
+	cachedStore.LinkStore = pgStore
 	cachedStore.redisClient = rdb
 	cachedStore.ttl = 24 * time.Hour
 	cachedStore.linkNotFoundTTL = 60 * time.Second
 
+	clickWriter := NewClickWriter(pgStore, 10000)
+
 	srv := &Server{
 		db:      &cachedStore,
+		clicks:  clickWriter,
 		baseURL: baseURL,
 	}
 
@@ -117,8 +122,22 @@ func run() error {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 
+	// Order matters: stop the HTTP server first so no handler can still be
+	// sending to the click channel, then close the channel and drain it,
+	// and only then (via the deferred pool.Close) close the database.
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		// Handlers may still be running, so closing the click channel now could
+		// panic. Accept losing the buffered clicks rather than crashing.
 		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer drainCancel()
+
+	if err := clickWriter.Close(drainCtx); err != nil {
+		slog.Warn("click writer did not drain", "err", err)
+	} else {
+		slog.Info("click writer drained")
 	}
 
 	slog.Info("server stopped cleanly")

@@ -6,6 +6,7 @@ import (
 
 type Server struct {
 	db      LinkStore
+	clicks  ClickStore
 	baseURL string
 }
 

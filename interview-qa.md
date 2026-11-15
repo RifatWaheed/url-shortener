@@ -37,6 +37,7 @@ This file grows as the project grows. Each finished week adds its topics.
 20. [Bugs I found and fixed (behavioral / "hardest bug" material)](#20-bugs-i-found-and-fixed)
 21. [Open questions to answer before the interview](#21-open-questions-to-answer-before-the-interview)
 22. [Coming next (filled in as the project continues)](#22-coming-next)
+23. [Click analytics and async writes](#23-click-analytics-and-async-writes)
 
 ---
 
@@ -590,7 +591,7 @@ Ans: The ID shown is the digest of the **manifest list**, which includes a Build
 Ans: Steps are checked top to bottom. Once one step misses, **every step after it re-runs**. So: stable things first, changing things last. I copy `go.mod`/`go.sum` and run `go mod download` **before** `COPY . .`, so editing Go code doesn't re-download dependencies. `.dockerignore` keeps notes, `.git`, `.env` and binaries out of the build context, so they can't break the cache or leak secrets.
 
 **⭐ Q: What is a multi-stage build? Why do small images matter?**
-Ans: Stage 1 (`golang:1.27-alpine`) has the toolchain and compiles the binary. Stage 2 (`alpine:3.24`) copies **only** the binary. Only the last stage ships. Mine went from **804 MB → 41 MB** (13 MB compressed). Small images mean faster pushes/pulls/deploys and scale-out, less disk, and a **smaller attack surface** (no compiler, no source, fewer packages with CVEs).
+Ans: Stage 1 (`golang:1.27-alpine`) has the toolchain and compiles the binary. Stage 2 (now `distroless/static`, originally `alpine:3.24`) copies **only** the binary. Only the last stage ships. Mine went from **804 MB → 41 MB** (13 MB compressed), then to **24 MB** (5.6 MB compressed) after stripping and distroless. Small images mean faster pushes/pulls/deploys and scale-out, less disk, and a **smaller attack surface** (no compiler, no source, fewer packages with CVEs).
 
 **Q: Why `CGO_ENABLED=0`?**
 Ans: A fully static binary with no C library dependency, so it runs on minimal bases (alpine, distroless, even `scratch`). All my dependencies are pure Go.
@@ -599,7 +600,18 @@ Ans: A fully static binary with no C library dependency, so it runs on minimal b
 Ans: `ENTRYPOINT ["/bin/snip"]` (exec form) runs my binary as **PID 1**, so `docker stop`'s SIGTERM reaches it and graceful shutdown runs. Shell form (`ENTRYPOINT /bin/snip`) runs `/bin/sh -c`, the shell is PID 1 and doesn't forward the signal, so Docker waits 10 s and SIGKILLs it, cutting off in-flight requests.
 
 **Q: Why run as a non-root user?**
-Ans: Containers run as root by default. If the app is exploited, the attacker has root in the container, which makes escaping or tampering easier. `adduser` + `USER appuser` limits the damage.
+Ans: Containers run as root by default. If the app is exploited, the attacker has root in the container, which makes escaping or tampering easier. On alpine I used `adduser` + `USER appuser`. On distroless (no shell, so no `adduser`) I use the image's built-in `nonroot` user and still write `USER nonroot:nonroot` explicitly, so switching the tag can't silently bring back root.
+
+**Q: What does `-ldflags="-s -w"` do? What do you lose?**
+Ans: Linker flags: `-s` strips the symbol table, `-w` strips DWARF debug info, so the binary gets roughly 25–30% smaller. I lose the ability to attach a debugger like `dlv` to the prod binary. **Panic stack traces still have function names and line numbers**, because Go keeps them in its runtime table (`pclntab`), which isn't stripped. I also use `-trimpath` so the binary holds no local file paths and builds are reproducible.
+📍 `Dockerfile` line 7.
+*Follow-up:* "So how do you debug a crash in prod?" → logs and the stack trace (still intact), metrics, and reproduce locally with a debug build. Not by attaching a debugger to a prod container.
+
+**⭐ Q: scratch vs distroless vs alpine? Which did you pick and why?**
+Ans: **scratch** is an empty filesystem, so I'd have to add CA certificates, timezone data and a passwd entry myself. **distroless/static** has exactly those (CA certs, tzdata, a `nonroot` user) and nothing else: no shell, no package manager. **alpine** is a small Linux with busybox and `apk`, handy for debugging but more packages for scanners to flag and more tools for an attacker. I picked **distroless/static** for my static Go binary. Without CA certificates, TLS to managed Postgres/Redis fails with `x509: certificate signed by unknown authority`, which is the classic scratch trap. Result: **41 MB → 24 MB on disk, 13 MB → 5.6 MB compressed.**
+📍 `Dockerfile` line 10: `gcr.io/distroless/static-debian13:nonroot`.
+*Follow-up:* "What do you give up?" → no `docker exec sh`, no `wget` for a shell-based healthcheck, no `RUN` in the runtime stage (so no `adduser`; I use the built-in `nonroot` user, uid 65532). For emergencies: the `:debug-nonroot` tag or an ephemeral debug container.
+*Follow-up:* "When wouldn't the static variant work?" → If the binary needs libc (cgo, e.g. a C-based SQLite driver), use `distroless/base` or alpine.
 
 **Q: Does `EXPOSE 8080` publish the port?**
 Ans: No. It's documentation/metadata. Only `-p` / `ports:` publishes.
@@ -622,7 +634,8 @@ Ans: Compose puts every service on a default network with **built-in DNS**: the 
 Analogy: containers are apartments, the network is the internal hallway, and `ports:` cuts a front door to the street.
 
 **⭐ Q: Which services did you publish, and why only those?**
-Ans: Only the API (`8080`). Postgres is published as `127.0.0.1:5433:5432`, loopback only, so just my PC (pgAdmin) can reach it, not the Wi-Fi. Redis isn't published at all. It has **no password by default**, and anyone who can write to it could `SET` a short code to an attacker's URL: **cache poisoning** that redirects real users. Rule: expose only what something outside actually needs.
+Ans: Only the API (`8080`). Postgres is published as `127.0.0.1:5433:5432`, loopback only, so just my PC (pgAdmin) can reach it, not the Wi-Fi. Redis was first not published at all. It has **no password by default**, and anyone who can write to it could `SET` a short code to an attacker's URL: **cache poisoning** that redirects real users. Later I published it as `127.0.0.1:6379:6379` so `go run .` on my laptop could use it (without a published port, the host gets "connection refused": only containers on the Compose network can reach `redis:6379`). The loopback prefix keeps the original protection. Rule: expose only what something outside actually needs, and only to the interface that needs it.
+*Follow-up:* "What would you do in production?" → Never publish it. Require auth (`requirepass` / ACLs), use TLS, and keep it on a private network that only the API can reach.
 
 **Q: What does the `127.0.0.1:` prefix in a port mapping do?**
 Ans: Binds the published port to the host's loopback only. Without it Docker binds to `0.0.0.0` (every interface), and on Linux Docker's own iptables rules can even bypass `ufw`.
@@ -731,8 +744,11 @@ Ans: The key is hashed to a bucket index, so lookup goes straight to one bucket 
 | 8 KB / 1 GB | Postgres page size / heap segment size and max field size |
 | ~2 KB | TOAST threshold |
 | 804 MB → 41 MB (13 MB compressed) | Docker image before/after multi-stage build |
+| 41 MB → 24.3 MB (13.1 → 5.58 MB compressed) | After `-s -w` + distroless (the base itself is ~2 MB) |
 | 5 s / 10 s / 10 s / 60 s | ReadHeader / Read / Write / Idle server timeouts |
 | 10 s | Graceful shutdown deadline (also Docker's default stop grace before SIGKILL) |
+| 10,000 | Click buffer size (channel capacity) |
+| 5 s / 5 s | Per-insert timeout in the click writer / click drain deadline on shutdown |
 
 ---
 
@@ -769,6 +785,16 @@ Each of these is a ready-made answer to "Tell me about a hard bug" or "a time yo
 - **S/T:** TTL = time until expiry. If the link expired between the DB read and the cache write, the TTL would be ≤ 0.
 - **A/R:** In go-redis, a TTL of 0 means **no expiry**, so an edge-case race would have become a permanent bug. Now I serve the link but skip caching when the remaining time is ≤ 0.
 
+**7. Adding a feature turned a passing redirect test into a 500.**
+- **S/T:** After adding click tracking, `TestHandlers` "GET valid code -> 302" started returning **500**.
+- **A:** The test built `&Server{db: ..., baseURL: ...}` without the new `clicks` field, so `srv.clicks` was a **nil interface**. Calling `RecordClick` on it panicked, and my own `recoverPanic` middleware turned the panic into a clean 500, which is why the test failed instead of crashing.
+- **R:** Added a `fakeClickStore` that records clicks, so the test now also asserts that exactly one click is recorded per redirect. Lesson: adding a field to a struct that's built with a literal doesn't break the compile. Every place that builds it silently gets a nil.
+
+**8. I tested the wrong server.**
+- **S/T:** I ran `go run .` to test the new async click writer, curled a link, and got `302`s.
+- **A:** My app had actually crashed on startup (Redis unreachable on `127.0.0.1:6379`, because the Compose Redis wasn't published). The `302`s came from the **old Docker `api` container** still holding port 8080. The giveaway was that the response's `shortUrl` used Compose's `BASE_URL` (`localhost`), not mine (`127.0.0.1`).
+- **R:** Stopped the container, published Redis on loopback, retested. Lesson: before trusting a test, prove *which process* answered, using a version, a log line or a config-specific value.
+
 ---
 
 ## 21. Open questions to answer before the interview
@@ -786,8 +812,6 @@ These came up during the build and were deliberately left open. Answer them in y
 
 Sections to be added as the project continues (from the interview-readiness checklist):
 
-- **Docker image size:** scratch vs distroless vs alpine, `-ldflags="-s -w"` (Week 5 Thu)
-- **Click analytics + async writes:** event model, buffered channels, back-pressure, draining on shutdown (Week 6)
 - **Rate limiting:** fixed window vs sliding window vs token bucket, distributed state in Redis; "Design a rate limiter" (Week 6)
 - **CI/CD:** the pipeline step by step from commit to prod; CI vs CD; tagging by SHA; rollbacks; load balancing and statelessness (Week 7)
 - **Queues:** why queues, Redis Streams and consumer groups, idempotency, retries, dead-letter queues; Go + Python pipeline (Week 9)
@@ -796,3 +820,51 @@ Sections to be added as the project continues (from the interview-readiness chec
 - **Frontend + real-time:** Angular dashboard, SSE vs WebSockets (Week 11)
 - **System design fundamentals:** read replicas, sharding, CDNs, CAP theorem with a real example (Week 12)
 - **Behavioral:** STAR stories: a conflict, a failure, something you led, a hard bug (§20 has bug stories) (Week 12)
+
+---
+
+## 23. Click analytics and async writes
+
+📍 `clicks.go` (`ClickWriter`), `handlers.go` (`redirectHandler`), `main.go` (shutdown order), `migrations/000003`, `000005`.
+
+**⭐ Q: Why don't you write the click to Postgres inside the redirect handler?**
+Ans: The user wants the redirect, not my analytics. Writing inline puts a database round trip on the hot path: if Postgres is slow or down, redirects get slow or fail too. Now the handler drops the click into a **buffered channel** (a non-blocking send) and returns the 302 immediately. A single background goroutine takes clicks off the channel and inserts them.
+Analogy: the handler drops a letter in a post box and leaves; a postman delivers them.
+*Follow-up:* "So what's the cost?" → Durability. The buffer is in memory, so a crash (`kill -9`, OOM) loses whatever is in it. That's **at-most-once** delivery, which is acceptable for click counts but not for payments. Week 9 replaces the channel with Redis Streams to make it durable.
+
+**⭐ Q: What happens when the buffer is full?**
+Ans: `RecordClick` uses `select` with a `default` case. If the channel has no room, it logs and **drops** the click instead of waiting. I chose to sacrifice analytics over redirect latency. The alternative, a blocking send, is **back-pressure**: the slowness of the consumer pushes back on the producer. That's right when every event matters, wrong when the producer is a user waiting on a page.
+*Follow-up:* "How would you know you're dropping?" → Right now only a log line. In Week 10 it becomes a Prometheus counter with an alert, because silent data loss is the real danger.
+*Follow-up:* "Why 10,000?" → It absorbs a burst of roughly a few seconds of traffic while Postgres hiccups, and it costs ~1–2 MB of memory. A bigger buffer only delays the drop and loses more on a crash.
+
+**⭐ Q: Why does the writer use `context.Background()` and not the request's context?**
+Ans: `r.Context()` is cancelled as soon as the handler returns, which is right after the redirect. By the time the background goroutine inserts, that context is already dead, so every insert would fail with `context canceled`. The writer creates its own context with a 5 s timeout **per insert**, so one hung insert can't stall the queue forever.
+
+**Q: Why call `cancel()` directly in the loop instead of `defer cancel()`?**
+Ans: `defer` runs when the **function** returns, not at the end of each loop iteration. `run()` lives as long as the server, so the deferred cancels (and their timers) would pile up forever: a slow leak.
+
+**⭐ Q: Walk me through graceful shutdown now that there's a background writer.**
+Ans: The order matters, and each step depends on the one before it:
+1. `httpSrv.Shutdown` stops accepting connections and waits for in-flight handlers. After this, **no one can send** to the click channel.
+2. `clickWriter.Close` calls `close(ch)`. The writer's `for range` keeps delivering what's still buffered, then exits and calls `wg.Done()`. `Close` waits for that, bounded by a 5 s deadline.
+3. The deferred `pool.Close()` runs last, so the drain still has a database.
+
+*Follow-up:* "What if you closed the channel first?" → A handler still finishing would send on a closed channel, which **panics**. That's also why, if `Shutdown` times out, I skip `Close` and accept losing the buffer instead of risking a panic.
+
+**Q: `wg.Wait()` can't be cancelled. How does `Close` respect a deadline?**
+Ans: It runs `wg.Wait()` in a goroutine that closes a `done` channel when it finishes, then `select`s on `done` vs `ctx.Done()`. If the deadline wins, `Close` returns an error saying how many clicks were still buffered. The helper goroutine is left behind, which is fine because the process is exiting.
+
+**Q: Why `wg.Add(1)` before `go w.run()`, not inside `run`?**
+Ans: If `Add` ran inside the goroutine, `Wait()` could run before the goroutine was even scheduled, see a counter of 0, and return immediately. Then shutdown would skip the drain.
+
+**Q: Why is `ClickedAt` set in the handler and not by the database default?**
+Ans: With async writes, the insert can happen later than the click. Setting it in the handler records **when the user clicked**, not when the postman got to it, so a backed-up buffer doesn't skew the analytics.
+
+**Q: How did you add async writes without changing the handler?**
+Ans: `ClickWriter` implements the same `ClickStore` interface as `PostgresStore` and wraps it, the **decorator** pattern (same as `CachedStore` wrapping `LinkStore`). The only change was in `main.go`: `clicks: NewClickWriter(pgStore, 10000)` instead of `clicks: pgStore`. Tests use a `fakeClickStore` through the same interface.
+
+**Q: One writer goroutine does one insert at a time. Is that enough?**
+Ans: A local insert is ~1–3 ms, so roughly 300–1,000 clicks/s, which is enough for now. To scale: **batch** inserts (a multi-row `INSERT` or `COPY` every N clicks or every 100 ms, which turns 1,000 round trips into 1), or run several workers. Batching is the bigger win, because the cost is per round trip, not per row.
+
+**Q: Why the `(link_id, clicked_at)` composite index?**
+Ans: `/stats/:code` filters by `link_id` and usually by a time range or ordering on `clicked_at`. A composite B-tree with the equality column first serves both: it jumps to the link, then range-scans by time. It also replaces the single-column `link_id` index, because the composite's leading column covers those queries.

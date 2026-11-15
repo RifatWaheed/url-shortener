@@ -21,7 +21,7 @@ type CachedStore struct {
 const linkNotFound = "not-found"
 
 func (c *CachedStore) GetLink(ctx context.Context, shortCode string) (Link, error) {
-	key := "link:" + shortCode
+	key := "link:v2:" + shortCode
 	val, err := c.redisClient.Get(ctx, key).Result()
 
 	// cache miss

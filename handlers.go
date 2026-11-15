@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"time"
 )
 
 type HealthResponseObj struct {
@@ -59,7 +63,31 @@ func (srv *Server) redirectHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	click := Click{
+		LinkID:    link.Id,
+		ClickedAt: time.Now(),
+		Referrer:  r.Referer(),
+		UserAgent: r.UserAgent(),
+		IPAddress: clientIP(r),
+	}
+
+	if err := srv.clicks.RecordClick(r.Context(), click); err != nil {
+		slog.Warn("record click failed", "err", err, "linkID", link.Id)
+	}
+
 	http.Redirect(w, r, link.LongURL, http.StatusFound)
+}
+
+func clientIP(r *http.Request) netip.Addr {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr // RemoteAddr had no port
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}
+	}
+	return addr.Unmap() // "::ffff:1.2.3.4" -> "1.2.3.4"
 }
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {

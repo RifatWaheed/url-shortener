@@ -1,6 +1,42 @@
 # URL Shortener
 
-A URL shortening service written in Go, backed by PostgreSQL.
+A URL shortening service written in Go, backed by PostgreSQL and Redis.
+
+## Quick start with Docker (recommended)
+
+You only need [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine with the Compose plugin). Go, Postgres, Redis and the migrate CLI are not required on your machine.
+
+```sh
+docker compose up --build -d
+docker compose ps -a
+curl -i http://localhost:8080/health
+```
+
+One command starts four services, in this order:
+
+| Service | Image | Role | Reachable from your machine |
+|---------|-------|------|-----------------------------|
+| `postgres` | `postgres:18-alpine` | Database. Data is kept in the named volume `pgdata` | `127.0.0.1:5433` (for pgAdmin/psql; user `postgres`, password `snip_dev`) |
+| `redis` | `redis:8-alpine` | Redirect cache | No (internal only) |
+| `migrate` | `migrate/migrate:v4.20.1` | One-shot job: applies `migrations/`, then exits `0` | No |
+| `api` | `snip-api` (built from `Dockerfile`) | The Go API | `http://localhost:8080` |
+
+Startup is gated by healthchecks: `migrate` waits for Postgres to be healthy, and `api` waits for Postgres and Redis to be healthy **and** for `migrate` to finish successfully. If a migration fails, the API does not start.
+
+`docker compose ps -a` should show `postgres` and `redis` as `(healthy)` and `migrate` as `Exited (0)`. The API logs (`docker compose logs api`) should end with `connected to database`, `connected to redis` and `listening on`. A warning about a missing `.env` is expected: in Docker, config comes from `environment:` in `docker-compose.yml`, and `.env` is excluded from the image.
+
+The `snip_dev` password is a throwaway for local development only.
+
+| Command | What it does |
+|---------|--------------|
+| `docker compose logs -f api` | Follow the API logs |
+| `docker compose exec postgres psql -U postgres -d url_shortener` | Open psql inside the database container |
+| `docker compose down` | Stop and remove containers. **Data is kept** |
+| `docker compose down -v` | Same, and **delete the data volume** (start from an empty database) |
+
+The API image is a multi-stage build: compiled in `golang:1.27-alpine`, shipped on `gcr.io/distroless/static-debian13:nonroot` as a stripped static binary (about 24 MB on disk, 5.6 MB compressed). The runtime image has no shell, so `docker compose exec api sh` does not work. Use the logs, or swap to the `:debug-nonroot` tag temporarily if you need a shell.
+
+To run without Docker, follow the sections below.
 
 ## Prerequisites
 

@@ -27,6 +27,19 @@ func (f *fakeStore) GetLink(ctx context.Context, shortCode string) (Link, error)
 
 var _ LinkStore = (*fakeStore)(nil)
 
+// fakeClickStore records every click it receives, so tests can assert on them.
+// No mutex needed: in these tests the handler calls it synchronously.
+type fakeClickStore struct {
+	clicks []Click
+}
+
+func (f *fakeClickStore) RecordClick(ctx context.Context, c Click) error {
+	f.clicks = append(f.clicks, c)
+	return nil
+}
+
+var _ ClickStore = (*fakeClickStore)(nil)
+
 type handlerCase struct {
 	method       string
 	path         string
@@ -154,7 +167,8 @@ func TestHandlers(t *testing.T) {
 			if tc.store == nil {
 				tc.store = &fakeStore{}
 			}
-			srv := &Server{db: tc.store, baseURL: testBaseURL}
+			clicks := &fakeClickStore{}
+			srv := &Server{db: tc.store, clicks: clicks, baseURL: testBaseURL}
 
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			if tc.contentType != "" {
@@ -185,6 +199,10 @@ func TestHandlers(t *testing.T) {
 			if tc.wantLocation != "" {
 				if got := rec.Header().Get("Location"); got != tc.wantLocation {
 					t.Errorf("Location = %q, want %q", got, tc.wantLocation)
+				}
+				// A successful redirect must record exactly one click.
+				if len(clicks.clicks) != 1 {
+					t.Errorf("recorded %d clicks, want 1", len(clicks.clicks))
 				}
 			}
 		})

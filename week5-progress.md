@@ -1,6 +1,6 @@
 # Week 5 Progress — Docker
 
-**Where I stopped (2026-11-12):** Week 5 **Monday, Tuesday and Wednesday are DONE**. `docker compose up` brings up the whole stack in the right order, with **zero** `connection refused` on a cold start, and the Postgres data survives `down`/`up`. **Next is Thursday: image size** (see "Continue here").
+**Where I stopped (2026-11-15):** **Week 5 is DONE** (Mon–Thu). `docker compose up` brings up the whole stack in the right order with zero `connection refused`, data survives `down`/`up`, and the API image is now a stripped binary on distroless (**24.3 MB, 5.58 MB compressed**). README has a "Quick start with Docker" section. **Next is Week 6 S1: click events** (see "Continue here").
 
 ---
 
@@ -51,6 +51,18 @@ Side findings:
 - Two hex-named volumes in `docker volume ls` are **anonymous volumes**, most likely from the Redis image's `VOLUME /data`. `docker volume prune` cleans unused ones.
 - `Invoke-RestMethod` on `/shorten` showed blank `shortCode`/`shortUrl` columns. That's a PowerShell 5.1 display quirk: curl showed the correct `201` body. Use `| ConvertTo-Json` to see the data.
 
+### Thursday: image size
+
+| What | Where | Result |
+|---|---|---|
+| `-trimpath -ldflags="-s -w"` on `go build` | `Dockerfile` line 7 | Symbol table + DWARF debug info stripped; local paths removed from the binary |
+| Runtime base `alpine:3.24` → `gcr.io/distroless/static-debian13:nonroot` | `Dockerfile` line 10 | No shell, no `apk`; keeps CA certs + tzdata |
+| `adduser` removed, `USER nonroot:nonroot` (uid 65532) | `Dockerfile` line 12 | Still non-root, without needing a shell |
+| Image size | `docker images snip-api` | **41 MB → 24.3 MB** on disk, **13.1 MB → 5.58 MB** compressed |
+| Cold-start test (`down -v` → `up -d`) | — | postgres/redis `(healthy)`, `migrate` `Exited (0)`, API connected first try; `/health` 200, `POST /shorten` 201 |
+
+Tradeoffs (scratch vs distroless vs alpine) are in notes §20.
+
 ## Decisions made (and why)
 
 - **Builder `golang:1.27-alpine`**: must be at least the `go` version in go.mod.
@@ -66,6 +78,8 @@ Side findings:
 - **Mount `/var/lib/postgresql`, not `/data`**: required by PG 18+; leaves room for a side-by-side major upgrade.
 - **Healthcheck + `depends_on` conditions instead of `restart: on-failure`**: ordering is explicit; misconfiguration fails loudly once instead of crash-looping.
 - **Migrations are a gate** (`service_completed_successfully`): the API never starts against a half-migrated schema.
+- **Distroless over scratch/alpine**: scratch lacks CA certs (TLS to managed Postgres/Redis in Week 7 would fail) and tzdata; alpine ships a shell and package manager I don't need in prod.
+- **Strip the binary (`-s -w`)**: stack traces survive, only debugger support is lost.
 - **No restart policy for now.** Runtime crash recovery is a separate concern; it moves to the cloud host in Week 7 (or `restart: unless-stopped` in prod Compose).
 
 ---
@@ -87,20 +101,13 @@ The home PC gets its own empty `pgdata` volume on the first `up` (volumes are pe
 
 ---
 
-## Continue here: Thursday (image size)
+## Continue here: Week 6 S1 (click events)
 
-Read first:
-- `-ldflags="-s -w"`: what the symbol table and DWARF debug info are, and what you lose by stripping them.
-- Base images `scratch` vs distroless (`gcr.io/distroless/static`) vs `alpine`: what's inside each, and what you can no longer do (no shell for `docker exec`, no `wget` for a healthcheck, CA certificates, timezone data, how to run as non-root without `adduser`).
+`clicks` already exists from Week 2 (`migrations/000003_create_clicks_table.up.sql`: `link_id`, `clicked_at`, `referrer`, `user_agent`, `ip_address`, `country`). Geo is cut from the plan, so `country` stays NULL.
 
-Build (1 session, accelerated plan; the Dockerfile is glue, so Claude writes it and I explain it):
-1. Add `-ldflags="-s -w"` to the `go build` in `Dockerfile` and switch the runtime base to distroless. Compare against the current 41 MB.
-2. Scratch vs distroless vs alpine tradeoffs go in the notes.
-3. Rerun the cold-start test to confirm the stack still comes up healthy.
+Started (uncommitted on 2026-11-15): `Id` added to `Link` (`repository.go`), cache key bumped to a new version (`cache.go`). To check: the exact key string in `cache.go`, and whether `GetLink` actually fills `Id`.
 
-Then: Claude writes the README "run with Docker" section → add Week 5 Thu to `interview-qa.md` → Week 6.
-
----
+Then: record every redirect (synchronously first) → S2 makes it async with a buffered channel + background writer drained on shutdown.
 
 ## Useful commands
 
@@ -119,3 +126,4 @@ Then: Claude writes the README "run with Docker" section → add Week 5 Thu to `
 | `docker compose down -v` | Same, **and deletes volumes** (true cold start, data gone) |
 | `docker volume ls` / `docker volume prune` | List volumes / remove unused ones (anonymous leftovers) |
 | `docker images` / `docker ps -a` | Images / all containers on this machine |
+| `docker rmi snip-api:v1` | Delete an old image tag |

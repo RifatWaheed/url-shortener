@@ -4,14 +4,11 @@ COPY go.mod ./
 COPY go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /bin/snip .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bin/snip .
 # =================================================== #
 
-FROM alpine:3.24
-RUN adduser -D -u 10001 appuser
+FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /bin/snip /bin/snip
-USER appuser
+USER nonroot:nonroot
 EXPOSE 8080
 ENTRYPOINT ["/bin/snip"]
-
-

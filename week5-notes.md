@@ -364,6 +364,43 @@ Ans: Compose creates one default network (`url-shortener_default`) and attaches 
 
 ---
 
+## 20. Image size: stripping the binary and distroless (Thursday)
+
+Result: **41 MB → 24.3 MB on disk, 13.1 MB → 5.58 MB compressed.** Almost all of the 24 MB is my binary. The distroless base is about 2 MB.
+
+**Q: What does `-ldflags="-s -w"` do, and what do you lose?**
+Ans: `-ldflags` passes flags to the Go linker. `-s` drops the symbol table and `-w` drops the DWARF debug info. Together they cut the binary by roughly 25–30%. What I lose: attaching a debugger (`dlv`) to the production binary and some profiling detail. What I keep: **panic stack traces still show function names, files and line numbers**, because Go stores that in its own runtime table (`pclntab`), which `-s` doesn't remove. In practice, nobody attaches a debugger to a prod container, so it's a good trade.
+
+Follow-up: *And `-trimpath`?*
+Ans: Removes my build machine's file paths (like `/app/handlers.go`) from the binary. Builds become reproducible (same source → same bytes) and I don't leak my directory layout. Stack traces show module paths instead.
+
+**⭐ Q: scratch vs distroless vs alpine: what's in each, and why did you pick distroless?**
+Ans:
+
+| Base | What's inside | Shell / package manager | Good for |
+|---|---|---|---|
+| `scratch` | Nothing at all. Empty filesystem | No | Static binaries where I add CA certificates, timezone data and `/etc/passwd` myself |
+| `distroless/static` | CA certificates, timezone data, `/etc/passwd` with a `nonroot` user, `/tmp` | No | Static Go binaries: the minimum a real app needs, nothing else |
+| `alpine` | A small Linux: busybox shell, `apk`, musl libc | Yes | When I need to `exec` in, install tools, or run a shell-based healthcheck |
+
+I picked distroless because it's as small as it gets in practice without the scratch traps. From Week 7, I'll talk to managed Postgres and Redis over TLS. On scratch, the TLS handshake fails with `x509: certificate signed by unknown authority` because there's no CA bundle. `time.LoadLocation("Asia/Karachi")` also fails without timezone data. Distroless ships both. It also has fewer packages for vulnerability scanners to flag, and no shell for an attacker who gets code execution.
+
+Follow-up: *What do you give up?*
+Ans: No `docker exec ... sh`, no `wget`/`curl` inside the container, so no shell-based healthcheck. You can't `RUN` anything in the runtime stage (no `adduser`, so I use the image's built-in `nonroot` user, uid 65532). For debugging there's a `:debug-nonroot` tag with busybox, or `docker debug` / an ephemeral debug container in Kubernetes. Observability should come from logs and metrics anyway (Week 10), not from shelling into prod.
+
+Follow-up: *Why does the static variant work for you, and when would it not?*
+Ans: `CGO_ENABLED=0` gives a static binary with no libc dependency. If I needed cgo (e.g. a SQLite driver using C), I'd use `distroless/base` (which has glibc), or alpine with musl.
+
+**Q: Why `USER nonroot:nonroot` when the `:nonroot` tag already defaults to it?**
+Ans: It's explicit, so a reader doesn't need to know what the tag implies. If someone switches the tag to `:latest`, the container still won't run as root.
+
+**Q: What did the cold-start test show after the switch?**
+Ans: Same as before: postgres/redis `(healthy)`, `migrate` `Exited (0)`, API connected on the first try, `/health` 200 and `POST /shorten` 201. The uid change (10001 → 65532) didn't matter because the app writes nothing to disk.
+
+Side note: the `unable to find env variables` warning in the container logs is expected. `.env` is in `.dockerignore`, and in Docker the config comes from `environment:`. It's logged at WARN, which is a bit noisy for a normal path.
+
+---
+
 ## Interview summary
 
 - **Images are stacks of content-addressed layers plus a config; containers are running instances with a thin writable layer.** Identical layers are stored once and shared.
@@ -380,3 +417,4 @@ Ans: Compose creates one default network (`url-shortener_default`) and attaches 
 - **Match the condition to the type of service:** `service_healthy` for servers, `service_completed_successfully` for one-shot jobs. Migrations are a **gate**: if they fail, the API never starts.
 - **Restart policies are for runtime crashes, not startup order.** I removed `restart: on-failure`; the cold start now connects on the first try with zero errors.
 - **One network is enough here**; split into frontend/backend networks when a public-facing service must never reach the database.
+- **Small runtime image: stripped binary on distroless.** `-s -w` drops symbols and debug info (stack traces still work); distroless keeps CA certs and timezone data that scratch lacks. 41 MB → 24 MB on disk, 13 MB → 5.6 MB compressed. The cost is no shell in the container.
