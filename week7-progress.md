@@ -1,6 +1,6 @@
 # Week 7 Progress — CI/CD + cloud deploy
 
-**Where I stopped (2026-12-02):** S1 workflow pushed. **Run #1 failed on lint** (as designed: `docker` was skipped): errcheck flagged an unchecked `w.Write` in `middleware_test.go:27`, fixed with an explicit `_, _ =`. `test` (incl. `-race`) passed on the first run. **Next:** push the fix and confirm all three jobs go green, then S2: deploy.
+**Where I stopped (2026-12-02):** S1 workflow pushed. **Run #1 failed on lint** (as designed: `docker` was skipped): errcheck flagged an unchecked `w.Write` in `middleware_test.go:27`, fixed with an explicit `_, _ =`. `test` (incl. `-race`) passed on the first run. **Run #2 (commit `6389706`): all green.** test 14 s ∥ lint 39 s → docker 1 m 29 s (image build 1 m 8 s, 0% cached on the first build); total 2 m 14 s. Image pushed to GHCR as `sha-<commit>` + `latest`. **S1 DONE.** **S2 (deploy): host decided (Render + Neon + Upstash, $0, no card), nothing created yet.** Resume at "Continue here" at the bottom.
 
 Run #1 also warned that `actions/checkout@v4`, `setup-go@v5` and `golangci-lint-action@v8` target the deprecated Node.js 20 runtime. It's a warning, not a failure; bump those versions in a later pass.
 
@@ -26,6 +26,39 @@ Run #1 also warned that `actions/checkout@v4`, `setup-go@v5` and `golangci-lint-
 
 ---
 
-## Continue here: S2 (deploy)
+## S2: deploy — decisions made (2026-12-02), nothing deployed yet
 
-Deploy to Fly.io or Railway with managed Postgres + Redis, migrations as a release step, auto-deploy on merge to `main`.
+### Hosting choice: three free services, $0, no credit card
+
+**Hard constraint (mine):** no monthly charge and no card on file. With no card, nothing can be billed; the worst case is a free limit runs out and the app stops until next month.
+
+| Part | Service | Card | Catch |
+|---|---|---|---|
+| Go API (Docker image) | **Render** — free web service | No | Sleeps after ~15 min idle; first request after that takes ~30–60 s (cold start) |
+| Postgres | **Neon** — free plan | No | 0.5 GB storage; compute pauses when idle, wakes in ~1 s |
+| Redis | **Upstash** — free plan | No | Monthly command limit (far above demo traffic) |
+
+All three in the **same region** (US East N. Virginia or Europe Frankfurt) to keep API↔DB latency low.
+
+**Rejected, and why:**
+- **Fly.io:** card required even on Free. API machine $2.19 + Developer Postgres $4 (pauses after 15 min) + Redis as a self-run machine ~$2.19 ≈ $8.40/mo, minus $5 free credit ≈ **$3.40/mo**. Its partner Redis isn't available on Free.
+- **Railway:** $5 trial credit for 30 days (no card), then $1/mo free credit, which doesn't cover 3 services (app sleeps), or Hobby at **$5/mo**.
+
+Free tiers change often: check each signup page, and stop if one asks for a card.
+
+### Interview line
+"API on Render, Postgres on Neon, Redis on Upstash: managed services in one region. Free tier means cold starts, which I'd fix in production by paying for an always-on instance; the architecture doesn't change."
+
+### Code changes still needed (glue, Claude writes them)
+1. **`REDIS_URL` support** in `main.go` (~line 71): Upstash gives `rediss://default:<password>@<host>:6379` (password + TLS). The app currently only reads a bare `REDIS_ADDR`. Plan: if `REDIS_URL` is set, use `redis.ParseURL`; otherwise fall back to `REDIS_ADDR` so local Docker keeps working.
+2. **Migrations against Neon:** first time, run from the laptop with the existing `migrate.exe` and Neon's connection string. Later: a CI step before deploy.
+3. **Render config:** `ADDR=0.0.0.0:<Render's PORT>`, `DATABASE_URL` (Neon, `sslmode=require`), `REDIS_URL` (Upstash), `BASE_URL` (the Render URL). Auto-deploy only after CI checks pass.
+
+---
+
+## Continue here: S2 step 1 — Neon Postgres
+
+1. Go to **neon.tech**, sign up with GitHub (no card).
+2. Create project `snip`, region **US East (N. Virginia)** or **Europe (Frankfurt)**. Write down the region: Upstash and Render must match it.
+3. Dashboard → **Connect** → copy the connection string (`postgresql://user:password@ep-xxx...neon.tech/neondb?sslmode=require`). Save it privately. **Never commit it or paste it into chat**; it contains the DB password.
+4. Tell Claude the region. Next: step 2, Upstash Redis.

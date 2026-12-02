@@ -752,6 +752,7 @@ Ans: The key is hashed to a bucket index, so lookup goes straight to one bucket 
 | 10 s | Graceful shutdown deadline (also Docker's default stop grace before SIGKILL) |
 | 10,000 | Click buffer size (channel capacity) |
 | 5 s / 5 s | Per-insert timeout in the click writer / click drain deadline on shutdown |
+| 2 m 14 s | First green CI run: test 14 s ∥ lint 39 s → docker 1 m 29 s (0% layer cache on the first build) |
 | 10 tokens / 10 per min | Rate limit on `POST /shorten`: burst capacity / sustained rate (1 token per 6 s) |
 | 200 ms | Timeout on the rate-limit Redis call before failing open |
 | 20 s | Bucket key TTL = `ceil(capacity / rate)`, the time an empty bucket takes to refill |
