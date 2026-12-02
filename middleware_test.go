@@ -24,7 +24,7 @@ func TestRecoverPanic(t *testing.T) {
 
 func TestStatusRecorderKeepsFirstStatus(t *testing.T) {
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("hello"))
+		_, _ = w.Write([]byte("hello")) // body is irrelevant here; we only test which status wins
 		w.WriteHeader(http.StatusInternalServerError)
 	})
 

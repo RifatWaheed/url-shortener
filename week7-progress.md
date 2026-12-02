@@ -1,6 +1,8 @@
 # Week 7 Progress — CI/CD + cloud deploy
 
-**Where I stopped (2026-12-02):** S1 workflow written (`.github/workflows/ci.yml`) — not pushed/run yet. **Next:** push it, watch the first run in the Actions tab, fix anything lint flags. Then S2: deploy.
+**Where I stopped (2026-12-02):** S1 workflow pushed. **Run #1 failed on lint** (as designed: `docker` was skipped): errcheck flagged an unchecked `w.Write` in `middleware_test.go:27`, fixed with an explicit `_, _ =`. `test` (incl. `-race`) passed on the first run. **Next:** push the fix and confirm all three jobs go green, then S2: deploy.
+
+Run #1 also warned that `actions/checkout@v4`, `setup-go@v5` and `golangci-lint-action@v8` target the deprecated Node.js 20 runtime. It's a warning, not a failure; bump those versions in a later pass.
 
 ---
 
