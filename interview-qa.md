@@ -40,6 +40,7 @@ This file grows as the project grows. Each finished week adds its topics.
 23. [Click analytics and async writes](#23-click-analytics-and-async-writes)
 24. [Rate limiting](#24-rate-limiting)
 25. [Analytics queries (`/stats`)](#25-analytics-queries-stats)
+26. [CI/CD pipeline](#26-cicd-pipeline)
 
 ---
 
@@ -819,7 +820,7 @@ These came up during the build and were deliberately left open. Answer them in y
 
 Sections to be added as the project continues (from the interview-readiness checklist):
 
-- **CI/CD:** the pipeline step by step from commit to prod; CI vs CD; tagging by SHA; rollbacks; load balancing and statelessness (Week 7)
+- **Deploy:** release steps, migrations on deploy, rollbacks; load balancing and statelessness (Week 7 S2)
 - **Queues:** why queues, Redis Streams and consumer groups, idempotency, retries, dead-letter queues; Go + Python pipeline (Week 9)
 - **Auth + multi-tenancy:** JWT vs sessions, bcrypt, tenant scoping, OWASP basics, secrets management (Week 10)
 - **Observability:** logs → metrics → traces, Prometheus, Grafana, request IDs; "how do you debug prod?" (Week 10)
@@ -955,3 +956,36 @@ Ans: With the composite index, a link with thousands of clicks is fast. For a li
 
 **Q: How did you test the stats handler without a database?**
 Ans: `StatsStore` is an interface, so the test uses a `fakeStatsStore` that returns canned stats and records the `linkID` it was called with. The success case asserts the response's `shortCode` **and** that the handler passed the link's id from `GetLink`, not something else. The SQL itself would need an integration test against real Postgres.
+
+---
+
+## 26. CI/CD pipeline
+
+📍 `.github/workflows/ci.yml`, `.golangci.yml`, `Dockerfile`.
+
+**⭐ Q: What's the difference between CI and CD?**
+Ans: **CI (Continuous Integration):** every push or PR is automatically built and tested, so broken code is caught within minutes, not at release time. **Continuous Delivery:** every green build produces a deployable artifact (my Docker image in GHCR), and deploying is one click. **Continuous Deployment:** that green build goes to production automatically, with no human step. Snip does CI + delivery now; Week 7 S2 adds automatic deployment.
+
+**⭐ Q: Walk me through your pipeline, from commit to image.**
+Ans: One GitHub Actions workflow, three jobs:
+1. **Trigger:** a push to `main` or a PR into `main`. `concurrency` cancels an older run on the same branch.
+2. **`test`** (in parallel with lint): checkout → `setup-go` using the version in `go.mod`, with the module cache → `go vet` → `go test -race -count=1 ./...`.
+3. **`lint`** (in parallel): golangci-lint with errcheck, govet, staticcheck, ineffassign, unused.
+4. **`docker`** (`needs: [test, lint]`, so it only runs when both pass): Buildx builds the multi-stage Dockerfile, tags the image `sha-<commit>` and `latest`, and pushes it to GHCR, but only on pushes to `main`. PRs build the image without pushing, so a broken Dockerfile is caught before merge.
+
+*Follow-up:* "Why run test and lint in parallel?" → They don't depend on each other, so the pipeline takes as long as the slowest one, not the sum.
+
+**⭐ Q: Why tag images with the commit SHA and not just `latest`?**
+Ans: `latest` is a moving pointer: it says nothing about *which* code is running, and two deploys of `latest` can be different images. A SHA tag is immutable and maps an image back to one exact commit. Deploys reference the SHA, so a **rollback** is just "deploy the previous SHA", with no rebuild.
+
+**Q: How does the pipeline authenticate to GHCR? Where's the password?**
+Ans: There's no stored password. GitHub creates a short-lived `GITHUB_TOKEN` for each run, which expires when the run ends. The job asks for `packages: write` explicitly, and everything else is `contents: read`: least privilege, so a compromised step in the test job can't push images.
+
+**Q: What does `-race` do, and why `-count=1`?**
+Ans: `-race` builds the tests with Go's race detector, which catches two goroutines touching the same memory without synchronization. That's relevant here: the click writer and its shutdown drain are concurrent code. `-count=1` disables Go's test result cache, so CI always really runs the tests.
+
+**Q: How do you keep CI fast?**
+Ans: The Go module and build cache (`setup-go` `cache: true`), the Docker layer cache in GitHub Actions' cache (`cache-from/to: type=gha`), parallel jobs, and the Dockerfile copying `go.mod`/`go.sum` and running `go mod download` *before* `COPY . .`, so dependencies are only re-downloaded when they change.
+
+**Q: Why golangci-lint, and why the `std-error-handling` exclusion?**
+Ans: It runs several linters in one pass: errcheck (ignored errors, the class of bug #5 in §20), staticcheck (bugs and deprecated APIs), unused, ineffassign, govet. The exclusion stops errcheck flagging idioms like `defer rdb.Close()`, where ignoring the error is accepted practice, so the real findings aren't buried in noise.

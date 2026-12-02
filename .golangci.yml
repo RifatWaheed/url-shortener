@@ -1,0 +1,9 @@
+# golangci-lint v2 config. Default linters: errcheck, govet, ineffassign, staticcheck, unused.
+version: "2"
+
+linters:
+  exclusions:
+    presets:
+      # Don't demand error checks on Close/Flush/fmt.Print*, where ignoring the
+      # error is the accepted idiom (e.g. `defer rdb.Close()`).
+      - std-error-handling
