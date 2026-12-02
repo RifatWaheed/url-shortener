@@ -78,6 +78,30 @@ func (srv *Server) redirectHandler(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, link.LongURL, http.StatusFound)
 }
 
+func (srv *Server) statsHandler(w http.ResponseWriter, r *http.Request) {
+	shortCode := r.PathValue("code")
+	if err := ValidateShortCode(shortCode); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	// Code -> link id. Goes through the cache, same as a redirect.
+	link, err := srv.db.GetLink(r.Context(), shortCode)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	stats, err := srv.stats.GetStats(r.Context(), link.Id)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	stats.ShortCode = shortCode
+	writeJSON(w, http.StatusOK, stats)
+}
+
 func clientIP(r *http.Request) netip.Addr {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

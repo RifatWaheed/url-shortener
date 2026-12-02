@@ -38,6 +38,8 @@ This file grows as the project grows. Each finished week adds its topics.
 21. [Open questions to answer before the interview](#21-open-questions-to-answer-before-the-interview)
 22. [Coming next (filled in as the project continues)](#22-coming-next)
 23. [Click analytics and async writes](#23-click-analytics-and-async-writes)
+24. [Rate limiting](#24-rate-limiting)
+25. [Analytics queries (`/stats`)](#25-analytics-queries-stats)
 
 ---
 
@@ -749,6 +751,9 @@ Ans: The key is hashed to a bucket index, so lookup goes straight to one bucket 
 | 10 s | Graceful shutdown deadline (also Docker's default stop grace before SIGKILL) |
 | 10,000 | Click buffer size (channel capacity) |
 | 5 s / 5 s | Per-insert timeout in the click writer / click drain deadline on shutdown |
+| 10 tokens / 10 per min | Rate limit on `POST /shorten`: burst capacity / sustained rate (1 token per 6 s) |
+| 200 ms | Timeout on the rate-limit Redis call before failing open |
+| 20 s | Bucket key TTL = `ceil(capacity / rate)`, the time an empty bucket takes to refill |
 
 ---
 
@@ -805,6 +810,8 @@ These came up during the build and were deliberately left open. Answer them in y
 2. *(Caching)* Is a cache hit's `ExpiresAt` ever stale? Explain why or why not, given how the TTL is set.
 3. *(Compose)* `migrate` already waited for Postgres to be healthy and then finished. Why does `api` still wait for Postgres to be healthy too?
 4. *(Docker)* How would you write `wget -qO- http://localhost:8080/health` as an exec-form healthcheck `test`, and why can't you use it on a `scratch` or distroless image?
+5. *(Rate limiting)* `Retry-After` is `ceil(1/rate)`, the worst case. How would you change the Lua script so the client gets the *exact* wait time?
+6. *(Rate limiting)* The limiter was never tested live. What would you run to prove the 11th request gets a 429, and to prove fail-open works when Redis is stopped?
 
 ---
 
@@ -812,7 +819,6 @@ These came up during the build and were deliberately left open. Answer them in y
 
 Sections to be added as the project continues (from the interview-readiness checklist):
 
-- **Rate limiting:** fixed window vs sliding window vs token bucket, distributed state in Redis; "Design a rate limiter" (Week 6)
 - **CI/CD:** the pipeline step by step from commit to prod; CI vs CD; tagging by SHA; rollbacks; load balancing and statelessness (Week 7)
 - **Queues:** why queues, Redis Streams and consumer groups, idempotency, retries, dead-letter queues; Go + Python pipeline (Week 9)
 - **Auth + multi-tenancy:** JWT vs sessions, bcrypt, tenant scoping, OWASP basics, secrets management (Week 10)
@@ -868,3 +874,84 @@ Ans: A local insert is ~1–3 ms, so roughly 300–1,000 clicks/s, which is enou
 
 **Q: Why the `(link_id, clicked_at)` composite index?**
 Ans: `/stats/:code` filters by `link_id` and usually by a time range or ordering on `clicked_at`. A composite B-tree with the equality column first serves both: it jumps to the link, then range-scans by time. It also replaces the single-column `link_id` index, because the composite's leading column covers those queries.
+
+---
+
+## 24. Rate limiting
+
+📍 `luascripts/luascript.go` (token-bucket Lua), `ratelimit.go` (`RateLimiter`, `Allow`, `limit` middleware), `server.go` (only `POST /shorten` wrapped), `main.go` (capacity 10, rate 10/min). Algorithm comparison in `week6-notes.md` S3.
+
+**⭐ Q: Design a rate limiter.**
+Ans: Walk it in this order:
+1. **Requirements.** Limit per client (IP for anonymous, user/API key once there's auth). Return **429** with `Retry-After`. Must work across many API replicas. Must add almost no latency. Must not take the API down if it breaks.
+2. **Algorithm.** Token bucket: `capacity` = allowed burst, `rate` = sustained throughput. Fixed window has the boundary burst (2× the limit across a window edge); sliding log costs memory per request. Token bucket needs two numbers per client.
+3. **Where state lives.** Redis, shared by every replica. An in-process map gives each replica its own limit (N replicas = N× the limit) and resets on restart.
+4. **Atomicity.** The check-refill-take-write runs as one **Lua script**, so two replicas can't both spend the same last token. One round trip, too.
+5. **Placement.** HTTP middleware in front of the expensive route (`POST /shorten`), not on redirects or `/health`.
+6. **Failure mode.** Fail open with a short timeout (200 ms), logged and later alerted on.
+7. **Scale-up.** One Redis handles ~100k ops/s. Beyond that, shard bucket keys across a Redis Cluster (the key is in `KEYS[1]` so the cluster can route it). An edge limiter (CDN/API gateway) handles volumetric abuse before it reaches the app.
+
+*Follow-up:* "Where does the limit sit in a bigger system?" → Often at the API gateway / load balancer for coarse per-IP limits, plus in the app for per-user or per-plan limits that need business context.
+
+**⭐ Q: Explain the token bucket in your Lua script step by step.**
+Ans: Each client has a bucket hash `rl:<ip>` with `tokens` and `last`.
+1. `HMGET` both fields. If the key doesn't exist, `tonumber(false)` gives `nil`, so it's a new client: start with a **full** bucket and `last = now`.
+2. **Lazy refill:** `tokens = min(capacity, tokens + (now - last) * rate)`. No background timer refills buckets; the refill is computed when a request arrives.
+3. If `tokens >= 1`, take one and return 1; otherwise return 0.
+4. `HSET tokens, last = now` and `EXPIRE` the key after `ceil(capacity / rate)` seconds.
+
+*Follow-up:* "Why save `last = now` even when you reject?" → The refill up to `now` has already been added to `tokens`. Keeping the old `last` would credit the same seconds again on the next request.
+*Follow-up:* "Why that TTL?" → After `capacity / rate` seconds untouched, the bucket would be full anyway. A deleted key is treated as a full bucket, so expiring it changes nothing for the client and stops idle IPs from filling Redis.
+
+**⭐ Q: Why a Lua script instead of `HGET` then `HSET` from Go?**
+Ans: Read-modify-write race. Two replicas read `tokens = 1` at the same time, both allow, both write 0: two requests on one token. Redis runs a script atomically (nothing else runs in between), so the whole read → refill → take → write is one step. Alternative: `WATCH`/`MULTI`/`EXEC` (optimistic locking with retries), which is more code and more round trips.
+
+**Q: Whose clock does the script use, and why?**
+Ans: Redis's, via `redis.call('TIME')`. If each replica passed its own `time.Now()`, slightly skewed clocks would refill the same bucket inconsistently (a replica whose clock runs behind would make elapsed time negative). One clock removes that class of bug.
+
+**Q: Why build the script with `redis.NewScript` once, in the constructor?**
+Ans: `Script.Run` sends `EVALSHA <sha1>`, just the script's fingerprint. Redis runs its cached copy. Only if Redis doesn't have it (`NOSCRIPT`, e.g. after a restart) does go-redis fall back to `EVAL` with the full text. Building it once means the SHA1 is computed once.
+
+**⭐ Q: Redis is down. What does your limiter do?**
+Ans: **Fails open.** `Allow` returns the error, and the middleware logs a warning and calls the next handler. The Redis call also has a **200 ms timeout**, so a *slow* Redis fails open too instead of adding seconds to every request. Reasoning: the limiter is a protection layer, and a broken protection layer shouldn't cause an outage. A login or payment endpoint might **fail closed** instead, because there brute-forcing is worse than downtime.
+*Follow-up:* "How would you notice it's failing open?" → Right now only logs. In Week 10 it becomes a metric (`ratelimit_errors_total`) with an alert.
+
+**Q: What does the client get when it's limited?**
+Ans: `429 Too Many Requests`, a `Retry-After` header in seconds, and the standard JSON error body (`code: rate_limited`). `Retry-After` is `ceil(1/rate)`, the worst-case time for one token to drip back in: simple and slightly pessimistic. Well-behaved clients back off instead of hammering.
+
+**Q: What key do you limit on, and what are the traps?**
+Ans: `rl:` + the client IP from `RemoteAddr`. Traps: behind a load balancer every request has the LB's IP, so you read `X-Forwarded-For`, but only trust it when it was set by **your** proxy, otherwise a client sends a fake header and gets a fresh bucket per request. Many users behind one NAT share an IP, so per-IP limits must be generous; per-user limits come after auth (Week 10).
+
+**Q: How does the middleware stay out of the existing tests?**
+Ans: `Server.limiter` is a pointer, and `routes()` wraps `POST /shorten` only when it's non-nil. The tests build a `Server` without a limiter, so they're unchanged. That's the lesson from bug #7 (a new struct field silently being nil). The tradeoff: the concrete `*RateLimiter` can't be swapped for a fake. If I want middleware unit tests, I'd put `Allow` behind a small `Limiter` interface, like `ClickStore`.
+
+---
+
+## 25. Analytics queries (`/stats`)
+
+📍 `repository.go` (`GetStats`), `handlers.go` (`statsHandler`), `stats.go` (response types), `migrations/000005` (index).
+
+**⭐ Q: How does `/stats/{code}` work end to end?**
+Ans: Validate the code → `GetLink` (through the Redis cache) to turn the code into a `link_id` → three queries on `clicks`: total (`COUNT(*)`), clicks per day for the last 30 days (`date_trunc('day', clicked_at, 'UTC')` + `GROUP BY`), and top 5 referrers (`COALESCE(referrer, 'direct')` + `GROUP BY` + `ORDER BY clicks DESC LIMIT 5`). All three start with `WHERE link_id = $1`, so they use the `(link_id, clicked_at)` composite index.
+
+**⭐ Q: Explain `GROUP BY` and the rule about the `SELECT` list.**
+Ans: `GROUP BY` sorts rows into piles (one per distinct value) and aggregates like `COUNT(*)` work per pile. Every column in `SELECT` must be either a grouping column or an aggregate. Otherwise Postgres can't know *which* row of the pile to show, so it errors.
+
+**⭐ Q: Why `date_trunc('day', clicked_at, 'UTC')` and not just `date_trunc('day', clicked_at)`?**
+Ans: `clicked_at` is a `TIMESTAMPTZ` (stored as UTC). Without the third argument, the day is cut at midnight **in the session's time zone**. In pgAdmin my session was UTC+6, so the same click could fall on a different day than when the Go app (UTC session) queried it. Fixing the zone makes the answer the same for every client. A product with user dashboards would pass the user's zone instead.
+
+**Q: `Query` vs `QueryRow` in pgx, and why `rows.Err()`?**
+Ans: `QueryRow` is for exactly one row and reports errors (including "no rows") from `Scan`. `Query` returns a cursor you walk with `rows.Next()`. `Next()` returns `false` both when the rows run out **and** when an error happens mid-stream (e.g. the connection drops), so you must check `rows.Err()` after the loop or you'd silently return a partial result. `rows.Close()` returns the connection to the pool; I `defer` it and also close the first cursor explicitly before starting the second query.
+
+**Q: Why initialise the slices to `[]DayCount{}` instead of leaving them nil?**
+Ans: `encoding/json` encodes a nil slice as `null` and an empty slice as `[]`. A link with no clicks would otherwise return `"clicksPerDay": null`, and a frontend calling `.map()` on it crashes. An API should return a consistent type.
+
+**Q: The three queries aren't in a transaction. Can the numbers disagree?**
+Ans: Yes, slightly: a click inserted between query 1 and query 3 could be counted in one and not the other. For a dashboard that's harmless. If it mattered, I'd run them in one `REPEATABLE READ` read-only transaction so all three see the same snapshot (§10), at the cost of holding a transaction open a bit longer.
+
+**⭐ Q: This runs `COUNT(*)` on raw clicks every request. How does it scale?**
+Ans: With the composite index, a link with thousands of clicks is fast. For a link with millions of clicks, counting on every dashboard load is wasted work. The fix is **pre-aggregation**: a worker maintains a `daily_link_stats (link_id, day, clicks)` table (or counters in Redis) as events arrive, so `/stats` reads a handful of rows. That's exactly Week 9: clicks go to a Redis Stream and a Python worker aggregates them. Alternatives: a materialized view refreshed periodically, or a columnar analytics store (ClickHouse) at large scale. Also cache `/stats` responses for a short TTL.
+*Follow-up:* "Why not a materialized view?" → `REFRESH` recomputes the whole thing and data is stale between refreshes; incremental aggregation from a stream is fresher and cheaper per event.
+
+**Q: How did you test the stats handler without a database?**
+Ans: `StatsStore` is an interface, so the test uses a `fakeStatsStore` that returns canned stats and records the `linkID` it was called with. The success case asserts the response's `shortCode` **and** that the handler passed the link's id from `GetLink`, not something else. The SQL itself would need an integration test against real Postgres.

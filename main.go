@@ -89,10 +89,15 @@ func run() error {
 
 	clickWriter := NewClickWriter(pgStore, 10000)
 
+	// Per IP: bursts of up to 10, then 1 new token every 6 s (10 per minute sustained).
+	limiter := NewRateLimiter(rdb, 10, 10.0/60)
+
 	srv := &Server{
 		db:      &cachedStore,
 		clicks:  clickWriter,
+		stats:   pgStore,
 		baseURL: baseURL,
+		limiter: limiter,
 	}
 
 	httpSrv := &http.Server{

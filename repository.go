@@ -79,3 +79,72 @@ func (pgStore *PostgresStore) RecordClick(ctx context.Context, click Click) erro
 	}
 	return nil
 }
+
+// GetStats summarises one link's clicks. All three queries filter on link_id
+// first, so they're served by the (link_id, clicked_at) index.
+func (pgStore *PostgresStore) GetStats(ctx context.Context, linkID int64) (Stats, error) {
+	// Empty slices, not nil: a link with no clicks must encode as [], not null.
+	stats := Stats{
+		ClicksPerDay: []DayCount{},
+		TopReferrers: []ReferrerCount{},
+	}
+
+	// 1. Total clicks, all time (one row -> QueryRow).
+	err := pgStore.db.QueryRow(ctx,
+		`SELECT COUNT(*) FROM clicks WHERE link_id = $1`, linkID,
+	).Scan(&stats.TotalClicks)
+	if err != nil {
+		return Stats{}, fmt.Errorf("count clicks: %w", err)
+	}
+
+	// 2. Clicks per day for the last 30 days. Days are cut at UTC midnight so the
+	// answer doesn't depend on the connection's time zone.
+	rows, err := pgStore.db.Query(ctx,
+		`SELECT date_trunc('day', clicked_at, 'UTC') AS day, COUNT(*) AS clicks
+		 FROM clicks
+		 WHERE link_id = $1 AND clicked_at >= now() - interval '30 days'
+		 GROUP BY day
+		 ORDER BY day DESC`, linkID)
+	if err != nil {
+		return Stats{}, fmt.Errorf("clicks per day: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var d DayCount
+		if err := rows.Scan(&d.Day, &d.Clicks); err != nil {
+			return Stats{}, fmt.Errorf("scan day: %w", err)
+		}
+		stats.ClicksPerDay = append(stats.ClicksPerDay, d)
+	}
+	if err := rows.Err(); err != nil {
+		return Stats{}, fmt.Errorf("clicks per day: %w", err)
+	}
+	rows.Close() // free the connection now; the deferred Close becomes a no-op
+
+	// 3. Top 5 referrers, all time. NULL referrer = typed in / no Referer header.
+	rows, err = pgStore.db.Query(ctx,
+		`SELECT COALESCE(referrer, 'direct') AS referrer, COUNT(*) AS clicks
+		 FROM clicks
+		 WHERE link_id = $1
+		 GROUP BY 1
+		 ORDER BY clicks DESC
+		 LIMIT 5`, linkID)
+	if err != nil {
+		return Stats{}, fmt.Errorf("top referrers: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var rc ReferrerCount
+		if err := rows.Scan(&rc.Referrer, &rc.Clicks); err != nil {
+			return Stats{}, fmt.Errorf("scan referrer: %w", err)
+		}
+		stats.TopReferrers = append(stats.TopReferrers, rc)
+	}
+	if err := rows.Err(); err != nil {
+		return Stats{}, fmt.Errorf("top referrers: %w", err)
+	}
+
+	return stats, nil
+}

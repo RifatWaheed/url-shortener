@@ -40,16 +40,32 @@ func (f *fakeClickStore) RecordClick(ctx context.Context, c Click) error {
 
 var _ ClickStore = (*fakeClickStore)(nil)
 
+// fakeStatsStore returns canned stats and remembers which link id it was asked for.
+type fakeStatsStore struct {
+	stats     Stats
+	err       error
+	gotLinkID int64
+}
+
+func (f *fakeStatsStore) GetStats(ctx context.Context, linkID int64) (Stats, error) {
+	f.gotLinkID = linkID
+	return f.stats, f.err
+}
+
+var _ StatsStore = (*fakeStatsStore)(nil)
+
 type handlerCase struct {
-	method       string
-	path         string
-	contentType  string
-	body         string
-	store        *fakeStore
-	wantStatus   int
-	wantCode     string // "" = don't check the JSON envelope
-	wantShortURL string // "" = don't check the shorten response
-	wantLocation string // "" = don't check the redirect target
+	method        string
+	path          string
+	contentType   string
+	body          string
+	store         *fakeStore
+	stats         *fakeStatsStore
+	wantStatus    int
+	wantCode      string // "" = don't check the JSON envelope
+	wantShortURL  string // "" = don't check the shorten response
+	wantLocation  string // "" = don't check the redirect target
+	wantStatsCode string // "" = don't check the stats response
 }
 
 func TestHandlers(t *testing.T) {
@@ -154,6 +170,37 @@ func TestHandlers(t *testing.T) {
 			wantLocation: "https://example.com/page",
 		},
 
+		// GET /stats/{code}
+		"GET /stats malformed code -> 404": {
+			method:     http.MethodGet,
+			path:       "/stats/abc-123",
+			wantStatus: http.StatusNotFound,
+			wantCode:   "link_not_found",
+		},
+		"GET /stats unknown code -> 404": {
+			method:     http.MethodGet,
+			path:       "/stats/abc1234",
+			store:      &fakeStore{err: ErrLinkNotFound},
+			wantStatus: http.StatusNotFound,
+			wantCode:   "link_not_found",
+		},
+		"GET /stats store failure -> 500": {
+			method:     http.MethodGet,
+			path:       "/stats/abc1234",
+			store:      &fakeStore{link: Link{Id: 42}},
+			stats:      &fakeStatsStore{err: errors.New("connection refused")},
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "internal_server_error",
+		},
+		"GET /stats success -> 200": {
+			method:        http.MethodGet,
+			path:          "/stats/abc1234",
+			store:         &fakeStore{link: Link{Id: 42}},
+			stats:         &fakeStatsStore{stats: Stats{TotalClicks: 5}},
+			wantStatus:    http.StatusOK,
+			wantStatsCode: "abc1234",
+		},
+
 		// method routing
 		"DELETE /shorten -> 405": {
 			method:     http.MethodDelete,
@@ -167,8 +214,11 @@ func TestHandlers(t *testing.T) {
 			if tc.store == nil {
 				tc.store = &fakeStore{}
 			}
+			if tc.stats == nil {
+				tc.stats = &fakeStatsStore{}
+			}
 			clicks := &fakeClickStore{}
-			srv := &Server{db: tc.store, clicks: clicks, baseURL: testBaseURL}
+			srv := &Server{db: tc.store, clicks: clicks, stats: tc.stats, baseURL: testBaseURL}
 
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			if tc.contentType != "" {
@@ -203,6 +253,20 @@ func TestHandlers(t *testing.T) {
 				// A successful redirect must record exactly one click.
 				if len(clicks.clicks) != 1 {
 					t.Errorf("recorded %d clicks, want 1", len(clicks.clicks))
+				}
+			}
+
+			if tc.wantStatsCode != "" {
+				var resp Stats
+				if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+					t.Fatalf("decode stats response: %v", err)
+				}
+				if resp.ShortCode != tc.wantStatsCode {
+					t.Errorf("shortCode = %q, want %q", resp.ShortCode, tc.wantStatsCode)
+				}
+				// The handler must look up stats by the link's id, not something else.
+				if tc.stats.gotLinkID != tc.store.link.Id {
+					t.Errorf("GetStats got link id %d, want %d", tc.stats.gotLinkID, tc.store.link.Id)
 				}
 			}
 		})
