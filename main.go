@@ -67,8 +67,11 @@ func run() error {
 
 	// ==============================================================================//
 
-	redisAddr := getEnv("REDIS_ADDR", "127.0.0.1:6379")
-	rdb := redis.NewClient(&redis.Options{Addr: redisAddr})
+	redisOpts, err := redisOptions()
+	if err != nil {
+		return err
+	}
+	rdb := redis.NewClient(redisOpts)
 	defer rdb.Close()
 
 	if err := rdb.Ping(ctx).Err(); err != nil {
@@ -89,15 +92,20 @@ func run() error {
 
 	clickWriter := NewClickWriter(pgStore, 10000)
 
+	// Header our own proxy writes the visitor's IP into (CF-Connecting-IP on Render).
+	// Leave it empty when nothing sits in front of the app: clients could fake it.
+	trustedIPHeader := os.Getenv("TRUSTED_IP_HEADER")
+
 	// Per IP: bursts of up to 10, then 1 new token every 6 s (10 per minute sustained).
-	limiter := NewRateLimiter(rdb, 10, 10.0/60)
+	limiter := NewRateLimiter(rdb, 10, 10.0/60, trustedIPHeader)
 
 	srv := &Server{
-		db:      &cachedStore,
-		clicks:  clickWriter,
-		stats:   pgStore,
-		baseURL: baseURL,
-		limiter: limiter,
+		db:              &cachedStore,
+		clicks:          clickWriter,
+		stats:           pgStore,
+		baseURL:         baseURL,
+		limiter:         limiter,
+		trustedIPHeader: trustedIPHeader,
 	}
 
 	httpSrv := &http.Server{
@@ -149,6 +157,24 @@ func run() error {
 
 	return nil
 
+}
+
+// redisOptions prefers REDIS_URL (managed Redis: password + TLS in one string,
+// e.g. rediss://default:<password>@<host>:6379) and falls back to a bare
+// REDIS_ADDR (local Docker: no password, no TLS).
+func redisOptions() (*redis.Options, error) {
+	redisURL := os.Getenv("REDIS_URL")
+	if redisURL == "" {
+		return &redis.Options{Addr: getEnv("REDIS_ADDR", "127.0.0.1:6379")}, nil
+	}
+
+	opts, err := redis.ParseURL(redisURL)
+	if err != nil {
+		// Don't wrap err: URL parse errors can quote the whole URL, and this
+		// one contains a password that would end up in the logs.
+		return nil, errors.New("REDIS_URL is not a valid redis:// or rediss:// URL")
+	}
+	return opts, nil
 }
 
 func getEnv(key, fallback string) string {

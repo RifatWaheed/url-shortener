@@ -79,6 +79,9 @@ The app loads a `.env` file from the project root when it starts. `.env` is in `
 | `DATABASE_URL` | yes | — | Postgres connection string, used by both the app and the migrate commands below |
 | `ADDR` | no | `127.0.0.1:8080` | Host and port the server listens on. Use `:8080` to listen on all interfaces |
 | `BASE_URL` | yes | — | Public URL that short links start with (trailing `/` is stripped). Locally `http://127.0.0.1:8080`; in production the URL users type, e.g. `https://sho.rt`. It isn't derived from `ADDR` because behind a proxy, container or load balancer the two differ |
+| `REDIS_ADDR` | no | `127.0.0.1:6379` | Redis host and port, for a Redis without password or TLS (local Docker) |
+| `REDIS_URL` | no | — | Full Redis URL for managed Redis, e.g. `rediss://default:<password>@<host>:6379` (`rediss` = TLS). Takes priority over `REDIS_ADDR` |
+| `TRUSTED_IP_HEADER` | no | — | Request header holding the visitor's real IP, set by a proxy you trust (e.g. `CF-Connecting-IP`). Leave empty when no proxy is in front, because clients could fake it |
 
 The app exits at startup if `DATABASE_URL` or `BASE_URL` is unset.
 

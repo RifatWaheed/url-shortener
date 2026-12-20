@@ -5,11 +5,12 @@ import (
 )
 
 type Server struct {
-	db      LinkStore
-	clicks  ClickStore
-	stats   StatsStore
-	baseURL string
-	limiter *RateLimiter // nil = no rate limiting (e.g. in tests)
+	db              LinkStore
+	clicks          ClickStore
+	stats           StatsStore
+	baseURL         string
+	limiter         *RateLimiter // nil = no rate limiting (e.g. in tests)
+	trustedIPHeader string
 }
 
 func (s *Server) routes() http.Handler {

@@ -1,6 +1,6 @@
 # Week 7 Progress — CI/CD + cloud deploy
 
-**Where I stopped (2026-12-02):** S1 workflow pushed. **Run #1 failed on lint** (as designed: `docker` was skipped): errcheck flagged an unchecked `w.Write` in `middleware_test.go:27`, fixed with an explicit `_, _ =`. `test` (incl. `-race`) passed on the first run. **Run #2 (commit `6389706`): all green.** test 14 s ∥ lint 39 s → docker 1 m 29 s (image build 1 m 8 s, 0% cached on the first build); total 2 m 14 s. Image pushed to GHCR as `sha-<commit>` + `latest`. **S1 DONE.** **S2 (deploy): host decided (Render + Neon + Upstash, $0, no card), nothing created yet.** Resume at "Continue here" at the bottom.
+**Where I stopped (2026-12-02):** S1 workflow pushed. **Run #1 failed on lint** (as designed: `docker` was skipped): errcheck flagged an unchecked `w.Write` in `middleware_test.go:27`, fixed with an explicit `_, _ =`. `test` (incl. `-race`) passed on the first run. **Run #2 (commit `6389706`): all green.** test 14 s ∥ lint 39 s → docker 1 m 29 s (image build 1 m 8 s, 0% cached on the first build); total 2 m 14 s. Image pushed to GHCR as `sha-<commit>` + `latest`. **S1 DONE.** **S2 (deploy): host decided (Render + Neon + Upstash, $0, no card), nothing created yet.** **2026-12-20:** `REDIS_URL` support written (uncommitted). Resume at "Continue here" at the bottom.
 
 Run #1 also warned that `actions/checkout@v4`, `setup-go@v5` and `golangci-lint-action@v8` target the deprecated Node.js 20 runtime. It's a warning, not a failure; bump those versions in a later pass.
 
@@ -49,16 +49,33 @@ Free tiers change often: check each signup page, and stop if one asks for a card
 ### Interview line
 "API on Render, Postgres on Neon, Redis on Upstash: managed services in one region. Free tier means cold starts, which I'd fix in production by paying for an always-on instance; the architecture doesn't change."
 
-### Code changes still needed (glue, Claude writes them)
-1. **`REDIS_URL` support** in `main.go` (~line 71): Upstash gives `rediss://default:<password>@<host>:6379` (password + TLS). The app currently only reads a bare `REDIS_ADDR`. Plan: if `REDIS_URL` is set, use `redis.ParseURL`; otherwise fall back to `REDIS_ADDR` so local Docker keeps working.
-2. **Migrations against Neon:** first time, run from the laptop with the existing `migrate.exe` and Neon's connection string. Later: a CI step before deploy.
-3. **Render config:** `ADDR=0.0.0.0:<Render's PORT>`, `DATABASE_URL` (Neon, `sslmode=require`), `REDIS_URL` (Upstash), `BASE_URL` (the Render URL). Auto-deploy only after CI checks pass.
+### Code changes
+1. **Done (2026-12-20): `REDIS_URL` support**: `redisOptions()` in `main.go`, tested in `main_test.go`. `REDIS_URL` wins; otherwise `REDIS_ADDR`, so local Docker is unchanged. The parse error is deliberately not wrapped, because it can quote the URL, password included. Confirmed against Upstash on 2026-12-20.
+2. **To do (core, mine): `clientIP` behind a proxy**, `handlers.go:105`. It reads `RemoteAddr`, which on Render is the proxy's IP, so all users would share one rate-limit bucket and every click would store the same IP. Render reportedly appends to a client-sent `X-Forwarded-For`, so its first entry can be faked. Confirm which headers arrive before choosing one.
+3. **To do (glue, Claude): deploy job in `ci.yml`**: migrate, then deploy the exact `sha-<commit>` image. Must change `cancel-in-progress` so a newer push can't kill a migration halfway.
+4. **To do (config): Render env vars**: `ADDR=0.0.0.0:<PORT>`, `DATABASE_URL`, `REDIS_URL`, `BASE_URL`. The GHCR image must be public, or Render needs registry credentials.
 
 ---
 
-## Continue here: S2 step 1 — Neon Postgres
+## S2 step 1, Neon Postgres: DONE (2026-12-20)
 
-1. Go to **neon.tech**, sign up with GitHub (no card).
-2. Create project `snip`, region **US East (N. Virginia)** or **Europe (Frankfurt)**. Write down the region: Upstash and Render must match it.
-3. Dashboard → **Connect** → copy the connection string (`postgresql://user:password@ep-xxx...neon.tech/neondb?sslmode=require`). Save it privately. **Never commit it or paste it into chat**; it contains the DB password.
-4. Tell Claude the region. Next: step 2, Upstash Redis.
+Project `Snip`, region **AWS Europe Central 1 (Frankfurt)**, so Upstash and Render must match. Direct connection (pooling off, because migrations take a session-level lock), `sslmode=verify-full`, `channel_binding` removed. `migrate ... up` says `no change` and `version` says `5`: all migrations are applied.
+
+---
+
+## S2 step 2, Upstash Redis: DONE (2026-12-20)
+
+Database `Snip`, Free tier (500k commands/month), Frankfurt, TLS on. `go run .` locally with `DATABASE_URL` = Neon and `REDIS_URL` = Upstash logs `connected to database`, `connected to redis`, `listening on`. Only startup was checked, no requests yet.
+
+---
+
+## Continue here: S2 step 3, `clientIP` behind a proxy (core, mine)
+
+- New optional env var `TRUSTED_IP_HEADER`. Empty (local) = use `RemoteAddr`, as today. On Render, the plan is `CF-Connecting-IP`.
+- `clientIP` (`handlers.go:105`) needs the header name; both callers must pass it: `handlers.go:71` and `ratelimit.go:47`.
+- Header missing or not a valid IP → fall back to `RemoteAddr`.
+- Table-driven test, including "a client sends the header but none is trusted → ignored".
+- **Status 2026-12-20:** `clientIP` written and wired through `Server`, `RateLimiter` and `main.go`. `TestClientIP` passes (`clientip_test.go`). **Next: commit + push, then step 4 Render.**
+- After the Render deploy: check that the header arrives and that a faked one is overwritten.
+
+Then: step 4 Render → step 5 deploy job.

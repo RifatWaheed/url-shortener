@@ -13,18 +13,20 @@ import (
 )
 
 type RateLimiter struct {
-	redisClient *redis.Client
-	capacity    int
-	rate        float64
-	redisScript *redis.Script
+	redisClient     *redis.Client
+	capacity        int
+	rate            float64
+	redisScript     *redis.Script
+	trustedIPHeader string // see clientIP; empty = use RemoteAddr
 }
 
-func NewRateLimiter(redisClient *redis.Client, capacity int, rate float64) *RateLimiter {
+func NewRateLimiter(redisClient *redis.Client, capacity int, rate float64, trustedIPHeader string) *RateLimiter {
 	return &RateLimiter{
-		redisClient: redisClient,
-		capacity:    capacity,
-		rate:        rate,
-		redisScript: redis.NewScript(luascripts.TokenBucketScript),
+		redisClient:     redisClient,
+		capacity:        capacity,
+		rate:            rate,
+		redisScript:     redis.NewScript(luascripts.TokenBucketScript),
+		trustedIPHeader: trustedIPHeader,
 	}
 }
 
@@ -44,7 +46,7 @@ func (rl *RateLimiter) limit(next http.HandlerFunc) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), 200*time.Millisecond)
 		defer cancel()
 
-		key := "rl:" + clientIP(r).String()
+		key := "rl:" + clientIP(r, rl.trustedIPHeader).String()
 		allowed, err := rl.Allow(ctx, key)
 		if err != nil {
 			// Fail open: a broken limiter must not take the whole API down.

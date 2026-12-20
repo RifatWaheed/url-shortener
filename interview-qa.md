@@ -223,6 +223,10 @@ Ans: When we shut down via the signal path, nobody reads `errCh` any more. `List
 Follow-up: *Why `run() error` instead of putting everything in `main()`?*
 Ans: `os.Exit` skips deferred calls. With `run()`, all the `defer`s (close pool, close Redis) run first, and `main` does the single `os.Exit(1)` at the end. It also makes the startup logic testable.
 
+**Q: How does the same binary talk to local Redis and to a managed Redis?**
+Ans: Config, not code. `redisOptions()` in `main.go` uses `REDIS_URL` if set (`rediss://user:password@host:port`, where the second `s` means TLS), otherwise a bare `REDIS_ADDR` for local Docker. CI builds one image and every environment only changes env vars.
+*Follow-up:* "Why don't you wrap the URL parse error like your other errors?" → Go's URL parse errors can quote the whole input, and this one contains a password. Wrapping it would write the secret to the logs.
+
 ---
 
 ## 5. Testing in Go

@@ -68,7 +68,7 @@ func (srv *Server) redirectHandler(w http.ResponseWriter, r *http.Request) {
 		ClickedAt: time.Now(),
 		Referrer:  r.Referer(),
 		UserAgent: r.UserAgent(),
-		IPAddress: clientIP(r),
+		IPAddress: clientIP(r, srv.trustedIPHeader),
 	}
 
 	if err := srv.clicks.RecordClick(r.Context(), click); err != nil {
@@ -102,7 +102,15 @@ func (srv *Server) statsHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, stats)
 }
 
-func clientIP(r *http.Request) netip.Addr {
+func clientIP(r *http.Request, trustedHeader string) netip.Addr {
+	if trustedHeader != "" {
+		header := r.Header.Get(trustedHeader)
+		addr, err := netip.ParseAddr(header)
+		if err == nil {
+			return addr.Unmap()
+		}
+	}
+
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr // RemoteAddr had no port
