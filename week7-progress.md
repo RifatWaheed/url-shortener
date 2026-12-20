@@ -69,13 +69,26 @@ Database `Snip`, Free tier (500k commands/month), Frankfurt, TLS on. `go run .` 
 
 ---
 
-## Continue here: S2 step 3, `clientIP` behind a proxy (core, mine)
+## S2 step 3, `clientIP` behind a proxy: DONE (2026-12-20)
 
-- New optional env var `TRUSTED_IP_HEADER`. Empty (local) = use `RemoteAddr`, as today. On Render, the plan is `CF-Connecting-IP`.
-- `clientIP` (`handlers.go:105`) needs the header name; both callers must pass it: `handlers.go:71` and `ratelimit.go:47`.
-- Header missing or not a valid IP → fall back to `RemoteAddr`.
-- Table-driven test, including "a client sends the header but none is trusted → ignored".
-- **Status 2026-12-20:** `clientIP` written and wired through `Server`, `RateLimiter` and `main.go`. `TestClientIP` passes (`clientip_test.go`). **Next: commit + push, then step 4 Render.**
-- After the Render deploy: check that the header arrives and that a faked one is overwritten.
+`TRUSTED_IP_HEADER` (empty locally, `CF-Connecting-IP` on Render) is read in `main.go` and passed to `Server` and `RateLimiter`. Missing or invalid header → `RemoteAddr`. Tests in `clientip_test.go`.
 
-Then: step 4 Render → step 5 deploy job.
+## S2 step 4, Render: LIVE (2026-12-20)
+
+**https://url-shortener-sha.onrender.com**, image `sha-b7c6a08...` from GHCR, free instance.
+
+- Deploy 1 failed: typo in `sslmode`; the app refused to start (fail fast).
+- Deploy 2 failed: the first DB ping hit its 5 s timeout (`main.go:59`), probably while Neon was waking up. The restart connected fine. Worked around by waking Neon before deploying.
+- Tested live: shorten, redirect (302), `/stats` counts clicks, 429 with `Retry-After`. A client-sent `CF-Connecting-IP` is rejected by Cloudflare (403, error 1000); faked `X-Forwarded-For` / `True-Client-IP` don't get around the limit.
+
+**Found: the first service was far from its data.** Redirect 143 ms inside the app, `/stats` ~830 ms from my laptop vs ~250 ms for `/health`, i.e. about 145 ms per Redis/DB call. The region had been left on the default (most likely Oregon; not checked in the dashboard). Note: the DNS name `gcp-us-west1-1.origin.onrender.com` is **not** evidence, because the Frankfurt service has the same one.
+
+**Moved (2026-12-20): https://url-shortener-sha-srjc.onrender.com.** From my laptop: `/health` ~190 ms, redirect ~190-250 ms, `/stats` ~190 ms. Redis connect at startup: 84 ms (was ~730 ms). Burst limit correct: 10 allowed, then 429.
+
+## Continue here
+
+1. `BASE_URL` is fixed on the new service. Still to confirm: Health Check Path set to `/health` (no health checks in its first log).
+2. ~~Confirm that clicks store the real visitor IP~~ Done: the `clicks` rows hold the visitor's public IP, not a proxy address.
+3. Delete the old service `url-shortener-sha`.
+4. ~~Retry the startup DB ping~~ Done: `pingWithRetry` in `main.go`, tested in `main_test.go`. Not deployed yet.
+5. Glue, Claude: deploy job in `ci.yml` (migrate, then deploy the `sha-<commit>` image).

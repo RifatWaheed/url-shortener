@@ -56,10 +56,7 @@ func run() error {
 	}
 	defer pool.Close()
 
-	pingCtx, cancelPing := context.WithTimeout(ctx, 5*time.Second)
-	defer cancelPing()
-
-	if err := pool.Ping(pingCtx); err != nil {
+	if err := pingWithRetry(ctx, pool.Ping, 5, 2*time.Second); err != nil {
 		return fmt.Errorf("ping database: %w", err)
 	}
 
@@ -182,4 +179,35 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// pingWithRetry gives a dependency time to come up (Neon pauses idle databases
+// and needs a moment to wake) instead of failing the whole startup on one try.
+func pingWithRetry(ctx context.Context, ping func(context.Context) error, attempts int, wait time.Duration) error {
+	var lastErr error
+
+	for i := 1; i <= attempts; i++ {
+		// A fresh timeout per attempt: a shared one would already be used up by attempt 2.
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		lastErr = ping(pingCtx)
+		cancel() // not defer: that would only run when the function returns
+
+		if lastErr == nil {
+			return nil
+		}
+		slog.Warn("database not ready", "attempt", i, "of", attempts, "err", lastErr)
+
+		if i == attempts {
+			break // no point waiting after the last attempt
+		}
+
+		// Unlike time.Sleep, this stops waiting as soon as a shutdown signal arrives.
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	return fmt.Errorf("gave up after %d attempts: %w", attempts, lastErr)
 }

@@ -207,7 +207,7 @@ Follow-up: *Why is `BASE_URL` separate from `ADDR`?*
 Ans: `ADDR` is where the server **listens** (`0.0.0.0:8080` in a container). `BASE_URL` is what **users** see in short links (`https://sho.rt`). Behind a proxy, container or load balancer they're different.
 
 **Q: Why ping the database at startup?**
-Ans: `pgxpool.New` doesn't actually connect. Pinging (with a 5 s timeout) proves the DB is reachable and the credentials work, so a broken config fails at deploy time, not on the first user request.
+Ans: `pgxpool.New` doesn't actually connect. Pinging (5 s timeout per attempt, with retries) proves the DB is reachable and the credentials work, so a broken config fails at deploy time, not on the first user request.
 
 **⭐ Q: What is graceful shutdown and how did you implement it?**
 Ans: On SIGTERM (what Docker, Kubernetes and most hosts send before killing a process), stop accepting new connections, let in-flight requests finish, then exit. Otherwise every deploy cuts off requests mid-flight.
@@ -222,6 +222,11 @@ Ans: When we shut down via the signal path, nobody reads `errCh` any more. `List
 
 Follow-up: *Why `run() error` instead of putting everything in `main()`?*
 Ans: `os.Exit` skips deferred calls. With `run()`, all the `defer`s (close pool, close Redis) run first, and `main` does the single `os.Exit(1)` at the end. It also makes the startup logic testable.
+
+**⭐ Q: What happens if the database isn't ready when your service starts?**
+Ans: The app pings it up to 5 times, with a 5 s timeout per attempt and 2 s between attempts, then exits with an error (about 33 s at worst). I added this after a real deploy failed: Neon pauses idle databases, and the single 5 s ping ran out, most likely while it was waking up. Limited retries handle a slow start, and giving up in the end still makes a wrong config fail the deploy.
+*Follow-up:* "Why not `time.Sleep` between attempts?" → It ignores shutdown signals. A `select` on `time.After` and `ctx.Done()` stops waiting at once. "Why a new timeout for each attempt?" → A shared one would already have expired by the second attempt. "Why a fixed wait?" → There's one instance and five tries. With many instances I'd use exponential backoff with jitter, so they don't all hit a recovering database at the same moment.
+📍 `main.go`, `pingWithRetry`.
 
 **Q: How does the same binary talk to local Redis and to a managed Redis?**
 Ans: Config, not code. `redisOptions()` in `main.go` uses `REDIS_URL` if set (`rediss://user:password@host:port`, where the second `s` means TLS), otherwise a bare `REDIS_ADDR` for local Docker. CI builds one image and every environment only changes env vars.
@@ -759,7 +764,9 @@ Ans: The key is hashed to a bucket index, so lookup goes straight to one bucket 
 | 2 m 14 s | First green CI run: test 14 s ∥ lint 39 s → docker 1 m 29 s (0% layer cache on the first build) |
 | 10 tokens / 10 per min | Rate limit on `POST /shorten`: burst capacity / sustained rate (1 token per 6 s) |
 | 200 ms | Timeout on the rate-limit Redis call before failing open |
-| 20 s | Bucket key TTL = `ceil(capacity / rate)`, the time an empty bucket takes to refill |
+| 60 s | Bucket key TTL = `ceil(capacity / rate)`, the time an empty bucket takes to refill |
+| ~830 ms → ~190 ms | `/stats` response time seen from my laptop, before/after moving the API next to its database and Redis |
+| ~730 ms → 84 ms | Time to connect to Redis at startup, before/after the same move |
 
 ---
 
@@ -805,6 +812,17 @@ Each of these is a ready-made answer to "Tell me about a hard bug" or "a time yo
 - **S/T:** I ran `go run .` to test the new async click writer, curled a link, and got `302`s.
 - **A:** My app had actually crashed on startup (Redis unreachable on `127.0.0.1:6379`, because the Compose Redis wasn't published). The `302`s came from the **old Docker `api` container** still holding port 8080. The giveaway was that the response's `shortUrl` used Compose's `BASE_URL` (`localhost`), not mine (`127.0.0.1`).
 - **R:** Stopped the container, published Redis on loopback, retested. Lesson: before trusting a test, prove *which process* answered, using a version, a log line or a config-specific value.
+
+**9. One rate-limit bucket for everyone behind a proxy (caught before deploying).**
+- **S/T:** The limiter used `RemoteAddr` as the client's IP. Behind Render's proxy that's the proxy's address, so all users would have shared 10 tokens.
+- **A:** I added `TRUSTED_IP_HEADER`, so the app reads the visitor's IP only from a header I configure. My first version returned an empty IP when the header was missing or invalid, which recreated the same shared bucket under the key `rl:invalid IP`. Now it falls back to `RemoteAddr`.
+- **R:** Table-driven tests cover missing, garbage and faked headers. On the live site, a faked `CF-Connecting-IP` is rejected by Cloudflare and a faked `X-Forwarded-For` doesn't get around the limit.
+📍 `handlers.go`, `clientIP`; `clientip_test.go`.
+
+**10. Cache hits that took 143 ms.**
+- **S/T:** On the first live deploy, a redirect served from Redis took 143 ms inside the app, and `/stats` took about 830 ms.
+- **A:** `/health`, which touches neither Redis nor Postgres, was fast, so the time was going into calls to them. One Redis call cost about 145 ms, far too much for one city, so the API had to be far from its data. I had left the region on the host's default while Postgres and Redis were in Frankfurt.
+- **R:** I created the service again in Frankfurt (no data to move, because the API is stateless). `/stats` went from ~830 ms to ~190 ms from my laptop, about the same as `/health`. Lesson: caching doesn't help if the cache is on another continent; put the app next to its data.
 
 ---
 
