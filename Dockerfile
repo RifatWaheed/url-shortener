@@ -4,7 +4,10 @@ COPY go.mod ./
 COPY go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bin/snip .
+# Declared this late on purpose: it changes every commit, and would otherwise
+# invalidate the cached module download above.
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /bin/snip .
 # =================================================== #
 
 FROM gcr.io/distroless/static-debian13:nonroot

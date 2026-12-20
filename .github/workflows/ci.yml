@@ -1,5 +1,5 @@
-# CI pipeline for Snip: test -> lint -> build Docker image -> push to GHCR.
-# Pull requests run everything but the push. Merges to main also publish the image.
+# Pipeline for Snip: test + lint -> build Docker image -> push to GHCR -> migrate -> deploy.
+# Pull requests stop after building the image. Pushes to main publish and deploy it.
 name: CI
 
 on:
@@ -8,10 +8,11 @@ on:
   pull_request:
     branches: [main]
 
-# A newer push to the same branch cancels the older, still-running pipeline.
+# One pipeline at a time per branch. On a PR, a newer push cancels the older run.
+# On main it waits instead: cancelling could kill a migration halfway.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Least privilege: jobs can only read the repo unless they ask for more.
 permissions:
@@ -80,8 +81,53 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: VERSION=${{ github.sha }} # shown by GET /health
           push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    needs: docker # the image must exist in GHCR before Render can pull it
+    if: github.event_name == 'push' # never deploy from a pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      APP_URL: https://url-shortener-sha-srjc.onrender.com
+    steps:
+      - uses: actions/checkout@v4 # for the migrations/ folder
+
+      # Before the deploy, so the new code never meets an old schema. If this
+      # fails, the job stops here and the old version keeps running.
+      - name: Run migrations
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          : "${DATABASE_URL:?add it as a repository secret}"
+          docker run --rm -v "$PWD/migrations:/migrations:ro" migrate/migrate:v4.20.1 \
+            -path /migrations -database "$DATABASE_URL" up
+
+      # The hook URL contains a key, hence a secret. imgURL picks the exact image
+      # to run: ${VAR,,} lowercases it (image names must be), %2F is "/", %3A is ":".
+      - name: Trigger the Render deploy
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          : "${HOOK:?add RENDER_DEPLOY_HOOK_URL as a repository secret}"
+          repo="${GITHUB_REPOSITORY,,}"
+          curl -fsS -X POST "${HOOK}&imgURL=ghcr.io%2F${repo/\//%2F}%3Asha-${GITHUB_SHA}"
+
+      # The hook only says "deploy queued". Wait until /health reports this commit.
+      - name: Wait until the new version is live
+        run: |
+          for i in $(seq 1 40); do
+            body=$(curl -fsS -m 10 "$APP_URL/health" || true)
+            echo "attempt $i: $body"
+            case "$body" in
+              *"$GITHUB_SHA"*) echo "deployed $GITHUB_SHA"; exit 0 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::the new version did not come up; check the Render logs"
+          exit 1

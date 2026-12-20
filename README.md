@@ -159,7 +159,7 @@ curl -i http://127.0.0.1:8080/health
 HTTP/1.1 200 OK
 Content-Type: application/json
 
-{"message":"server is up"}
+{"message":"server is up","version":"dev"}
 ```
 
 ### `POST /shorten`

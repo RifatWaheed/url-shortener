@@ -17,6 +17,10 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// version is the git commit this binary was built from. CI sets it with
+// -ldflags "-X main.version=<sha>"; plain `go run .` leaves it as "dev".
+var version = "dev"
+
 func main() {
 
 	if err := run(); err != nil {

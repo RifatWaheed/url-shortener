@@ -11,6 +11,7 @@ import (
 
 type HealthResponseObj struct {
 	Message string `json:"message"`
+	Version string `json:"version"`
 }
 
 type ShortenRequest struct {
@@ -123,6 +124,6 @@ func clientIP(r *http.Request, trustedHeader string) netip.Addr {
 }
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
-	healthResponse := HealthResponseObj{Message: "server is up"}
+	healthResponse := HealthResponseObj{Message: "server is up", Version: version}
 	writeJSON(w, http.StatusOK, healthResponse)
 }
