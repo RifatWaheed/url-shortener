@@ -1,6 +1,6 @@
 # Week 9 Progress: Redis Streams + Python worker
 
-**Status (2026-12-21): S1 designed, not built yet.** Work on the branch `week9-streams`, not `main`: every push to `main` deploys, and once clicks go to the stream, live `/stats` stops counting until the worker exists. Merge after S2.
+**Status (2026-12-21): S1 in progress. Clicks reach the Redis Stream with 5 of 6 fields; `event_id` and three safety limits are left.** Work on the branch `week9-streams`, not `main`: every push to `main` deploys, and once clicks go to the stream, live `/stats` stops counting until the worker exists. Merge after S2.
 
 ```
 redirect -> ClickWriter (channel) -> XADD clicks:stream -> Python worker -> Postgres -> /stats
@@ -40,9 +40,48 @@ Stream `clicks:stream`. Every value is a string, because stream fields have no t
 
 ---
 
+## S1: publish clicks to the stream (IN PROGRESS)
+
+**What changed:** the click writer used to insert into Postgres. Now it adds each click to a Redis Stream, and a Python worker (S2) will move clicks to Postgres.
+
+| What | Where |
+|---|---|
+| `StreamStore`: a `ClickStore` that writes to Redis with `XADD` | `stream.go:17`, `RecordClick` at `stream.go:21` |
+| `clickFields`: turns a `Click` into the stream fields. Unknown IP -> `""`, time -> UTC | `stream.go:35` |
+| Swap: `NewClickWriter(&StreamStore{redisClient: rdb}, 10000)` | `main.go:94` |
+| Table-driven test, no Redis needed | `stream_test.go` |
+
+I wrote the struct, the first `RecordClick` and the swap. Claude wrote `clickFields`, the error wrapping and the test, at my request.
+
+**Checked against local Redis (2026-12-21):** redirects return 302 and the entries show all 5 fields. `/stats` stays at 0 for these clicks, as expected until S2. Not tried on Upstash yet.
+
+**Good to know:**
+- `PostgresStore.RecordClick` (`repository.go:71`) is no longer called by the app. Decide in S2 whether to delete it.
+- The fields arrive in a different order each time, because Go maps have no order. Python must read them by name.
+- The first two test entries in the local stream have only `link_id`. Delete the stream before starting the worker: `docker compose exec redis redis-cli DEL clicks:stream`.
+
+### Which store does what
+
+An interface is a job description; a struct does the job. "Store" is Go's usual word for a .NET repository.
+
+| Struct | `LinkStore` | `ClickStore` | `StatsStore` |
+|---|---|---|---|
+| `PostgresStore` | yes | yes (no longer used) | yes |
+| `CachedStore` | yes (Redis, then Postgres) | - | - |
+| `StreamStore` | - | **yes, in use** | - |
+
+---
+
 ## Continue here
 
-1. **S1:** Redis stream producer in Go + unit test.
-2. **S2:** Python consumer with a consumer group, writing to Postgres; Compose service.
-3. **S3:** idempotency, retry, dead-letter stream; scheduled worker for the live site.
-4. DSA still open: 2 hashmap problems (Week 7), 2 graph problems (Week 9).
+**Finish S1**, one at a time, all in `stream.go` unless noted:
+1. `event_id`: a random unique string per click (`rand.Text` from `crypto/rand`). Add it in `RecordClick`, so `clickFields` stays predictable for the test.
+2. Cap the stream: `MaxLen: 100_000` and `Approx: true` in `XAddArgs`.
+3. Cut `referrer` and `user_agent` to a maximum length, with a test case. Clients control these headers and they now take up Redis memory.
+4. `ContextTimeoutEnabled = true` on `redisOpts`, after `main.go:74`. Without it go-redis ignores the 5 s limit at `clicks.go:43`.
+
+**Then:**
+- **S2:** Python consumer with a consumer group, writing to Postgres; Compose service.
+- **S3:** idempotency, retry, dead-letter stream; scheduled worker for the live site.
+- When Week 9 is done: add the queue questions to `interview-qa.md`, and correct §23 there (it says the stream replaces the channel; in fact the channel stays in front of it).
+- DSA still open: 2 hashmap problems (Week 7), 2 graph problems (Week 9).

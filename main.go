@@ -91,7 +91,7 @@ func run() error {
 	cachedStore.ttl = 24 * time.Hour
 	cachedStore.linkNotFoundTTL = 60 * time.Second
 
-	clickWriter := NewClickWriter(pgStore, 10000)
+	clickWriter := NewClickWriter(&StreamStore{redisClient: rdb}, 10000)
 
 	// Header our own proxy writes the visitor's IP into (CF-Connecting-IP on Render).
 	// Leave it empty when nothing sits in front of the app: clients could fake it.
