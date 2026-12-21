@@ -2,6 +2,8 @@
 
 A URL shortening service written in Go, backed by PostgreSQL and Redis.
 
+**Live:** https://url-shortener-sha-srjc.onrender.com/health (free hosting: the first request after a quiet period can take a minute)
+
 ## Quick start with Docker (recommended)
 
 You only need [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine with the Compose plugin). Go, Postgres, Redis and the migrate CLI are not required on your machine.

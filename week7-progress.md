@@ -1,6 +1,6 @@
 # Week 7 Progress — CI/CD + cloud deploy
 
-**Where I stopped (2026-12-02):** S1 workflow pushed. **Run #1 failed on lint** (as designed: `docker` was skipped): errcheck flagged an unchecked `w.Write` in `middleware_test.go:27`, fixed with an explicit `_, _ =`. `test` (incl. `-race`) passed on the first run. **Run #2 (commit `6389706`): all green.** test 14 s ∥ lint 39 s → docker 1 m 29 s (image build 1 m 8 s, 0% cached on the first build); total 2 m 14 s. Image pushed to GHCR as `sha-<commit>` + `latest`. **S1 DONE.** **S2 (deploy): host decided (Render + Neon + Upstash, $0, no card), nothing created yet.** **2026-12-20:** `REDIS_URL` support written (uncommitted). Resume at "Continue here" at the bottom.
+**Status (2026-12-20): Week 7 build DONE.** Live at https://url-shortener-sha-srjc.onrender.com (Render + Neon + Upstash, Frankfurt, $0). Every push to `main` is tested, built, migrated and deployed automatically. Next steps are at the bottom.
 
 Run #1 also warned that `actions/checkout@v4`, `setup-go@v5` and `golangci-lint-action@v8` target the deprecated Node.js 20 runtime. It's a warning, not a failure; bump those versions in a later pass.
 
@@ -51,9 +51,9 @@ Free tiers change often: check each signup page, and stop if one asks for a card
 
 ### Code changes
 1. **Done (2026-12-20): `REDIS_URL` support**: `redisOptions()` in `main.go`, tested in `main_test.go`. `REDIS_URL` wins; otherwise `REDIS_ADDR`, so local Docker is unchanged. The parse error is deliberately not wrapped, because it can quote the URL, password included. Confirmed against Upstash on 2026-12-20.
-2. **To do (core, mine): `clientIP` behind a proxy**, `handlers.go:105`. It reads `RemoteAddr`, which on Render is the proxy's IP, so all users would share one rate-limit bucket and every click would store the same IP. Render reportedly appends to a client-sent `X-Forwarded-For`, so its first entry can be faked. Confirm which headers arrive before choosing one.
-3. **To do (glue, Claude): deploy job in `ci.yml`**: migrate, then deploy the exact `sha-<commit>` image. Must change `cancel-in-progress` so a newer push can't kill a migration halfway.
-4. **To do (config): Render env vars**: `ADDR=0.0.0.0:<PORT>`, `DATABASE_URL`, `REDIS_URL`, `BASE_URL`. The GHCR image must be public, or Render needs registry credentials.
+2. **Done (step 3): `clientIP` behind a proxy**, `handlers.go:105`. It reads `RemoteAddr`, which on Render is the proxy's IP, so all users would share one rate-limit bucket and every click would store the same IP. Render reportedly appends to a client-sent `X-Forwarded-For`, so its first entry can be faked. Confirm which headers arrive before choosing one.
+3. **Done (step 5): deploy job in `ci.yml`**: migrate, then deploy the exact `sha-<commit>` image. See step 5.
+4. **Done (step 4): Render env vars**: `ADDR=0.0.0.0:<PORT>`, `DATABASE_URL`, `REDIS_URL`, `BASE_URL`. The GHCR image must be public, or Render needs registry credentials.
 
 ---
 
@@ -85,10 +85,16 @@ Database `Snip`, Free tier (500k commands/month), Frankfurt, TLS on. `go run .` 
 
 **Moved (2026-12-20): https://url-shortener-sha-srjc.onrender.com.** From my laptop: `/health` ~190 ms, redirect ~190-250 ms, `/stats` ~190 ms. Redis connect at startup: 84 ms (was ~730 ms). Burst limit correct: 10 allowed, then 429.
 
+Clicks store the visitor's public IP (checked in Neon), `BASE_URL` is correct and the health check path is `/health`.
+
+## S2 step 5, automatic deploys: DONE (2026-12-20)
+
+- `pingWithRetry` (`main.go`): 5 tries at startup, 5 s each, 2 s apart, so a sleeping Neon doesn't fail the deploy.
+- `deploy` job: migrate → Render deploy hook with `sha-<commit>` → poll `/health` until it reports that commit. Repository secrets: `DATABASE_URL`, `RENDER_DEPLOY_HOOK_URL`.
+- `/health` returns `version`. `cancel-in-progress` is now for pull requests only.
+- First run: commit `19caaf0` went live about 7 min after the push. Render took about 5 min to start the container (earlier deploys: ~11 s, cause unknown). The wait step gives up after about 7 min, so raise it if this keeps happening.
+
 ## Continue here
 
-1. `BASE_URL` is fixed on the new service. Still to confirm: Health Check Path set to `/health` (no health checks in its first log).
-2. ~~Confirm that clicks store the real visitor IP~~ Done: the `clicks` rows hold the visitor's public IP, not a proxy address.
-3. Delete the old service `url-shortener-sha`.
-4. ~~Retry the startup DB ping~~ Done: `pingWithRetry` in `main.go`, tested in `main_test.go`. Not deployed yet.
-5. Glue, Claude: deploy job in `ci.yml` (migrate, then deploy the `sha-<commit>` image).
+1. DSA: 2 hashmap problems.
+2. **Week 9 S1**: publish clicks to Redis Streams (Week 8 is folded into other weeks). Check first: Upstash's 500k commands/month with a polling consumer, and where the Python worker can run for free.

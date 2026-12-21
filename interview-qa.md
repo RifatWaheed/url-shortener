@@ -41,6 +41,7 @@ This file grows as the project grows. Each finished week adds its topics.
 24. [Rate limiting](#24-rate-limiting)
 25. [Analytics queries (`/stats`)](#25-analytics-queries-stats)
 26. [CI/CD pipeline](#26-cicd-pipeline)
+27. [Deployment, scaling and load balancing](#27-deployment-scaling-and-load-balancing)
 
 ---
 
@@ -762,6 +763,7 @@ Ans: The key is hashed to a bucket index, so lookup goes straight to one bucket 
 | 10,000 | Click buffer size (channel capacity) |
 | 5 s / 5 s | Per-insert timeout in the click writer / click drain deadline on shutdown |
 | 2 m 14 s | First green CI run: test 14 s ∥ lint 39 s → docker 1 m 29 s (0% layer cache on the first build) |
+| ~7 min | First automatic deploy, push to live. About 5 min of that was Render starting the container; the app itself was listening within 0.3 s |
 | 10 tokens / 10 per min | Rate limit on `POST /shorten`: burst capacity / sustained rate (1 token per 6 s) |
 | 200 ms | Timeout on the rate-limit Redis call before failing open |
 | 60 s | Bucket key TTL = `ceil(capacity / rate)`, the time an empty bucket takes to refill |
@@ -843,7 +845,6 @@ These came up during the build and were deliberately left open. Answer them in y
 
 Sections to be added as the project continues (from the interview-readiness checklist):
 
-- **Deploy:** release steps, migrations on deploy, rollbacks; load balancing and statelessness (Week 7 S2)
 - **Queues:** why queues, Redis Streams and consumer groups, idempotency, retries, dead-letter queues; Go + Python pipeline (Week 9)
 - **Auth + multi-tenancy:** JWT vs sessions, bcrypt, tenant scoping, OWASP basics, secrets management (Week 10)
 - **Observability:** logs → metrics → traces, Prometheus, Grafana, request IDs; "how do you debug prod?" (Week 10)
@@ -987,7 +988,7 @@ Ans: `StatsStore` is an interface, so the test uses a `fakeStatsStore` that retu
 📍 `.github/workflows/ci.yml`, `.golangci.yml`, `Dockerfile`.
 
 **⭐ Q: What's the difference between CI and CD?**
-Ans: **CI (Continuous Integration):** every push or PR is automatically built and tested, so broken code is caught within minutes, not at release time. **Continuous Delivery:** every green build produces a deployable artifact (my Docker image in GHCR), and deploying is one click. **Continuous Deployment:** that green build goes to production automatically, with no human step. Snip does CI + delivery now; Week 7 S2 adds automatic deployment.
+Ans: **CI (Continuous Integration):** every push or PR is automatically built and tested, so broken code is caught within minutes, not at release time. **Continuous Delivery:** every green build produces a deployable artifact (my Docker image in GHCR), and deploying is one click. **Continuous Deployment:** that green build goes to production automatically, with no human step. Snip does continuous deployment: every green push to `main` goes live (§27).
 
 **⭐ Q: Walk me through your pipeline, from commit to image.**
 Ans: One GitHub Actions workflow, three jobs:
@@ -1012,3 +1013,46 @@ Ans: The Go module and build cache (`setup-go` `cache: true`), the Docker layer 
 
 **Q: Why golangci-lint, and why the `std-error-handling` exclusion?**
 Ans: It runs several linters in one pass: errcheck (ignored errors, the class of bug #5 in §20), staticcheck (bugs and deprecated APIs), unused, ineffassign, govet. The exclusion stops errcheck flagging idioms like `defer rdb.Close()`, where ignoring the error is accepted practice, so the real findings aren't buried in noise.
+
+---
+
+## 27. Deployment, scaling and load balancing
+
+📍 `.github/workflows/ci.yml` (`deploy` job), `main.go` (`version`), `Dockerfile` (`ARG VERSION`).
+
+**⭐ Q: Walk me through your deploy, from merge to production.**
+Ans: After test, lint and the image build pass, the `deploy` job does three things:
+1. **Migrate:** runs golang-migrate against production Postgres. If it fails, the job stops and the old version keeps serving.
+2. **Deploy:** calls Render's deploy hook with the exact image, `sha-<commit>`.
+3. **Verify:** polls `/health` until it reports that commit. The hook only means "deploy queued", so without this step the pipeline could be green while production still runs old code.
+
+Render starts the new container, waits for its health check, then switches traffic and sends the old one SIGTERM, which triggers my graceful shutdown.
+
+**⭐ Q: Why run migrations before the new code, and what must you be careful about?**
+Ans: So new code never meets a schema it doesn't know. But the **old** code is still serving while the migration runs, so each migration must work with both versions. Adding a nullable column is safe; renaming or dropping one isn't. For those I'd use **expand/contract**: add the new column, deploy code that uses it, and drop the old one in a later release.
+
+**⭐ Q: A deploy is broken. How do you roll back?**
+Ans: Redeploy the previous commit's image; it's still in the registry, so there's no rebuild. The schema does **not** roll back, which is another reason migrations must stay compatible with the previous version.
+
+**Q: Why doesn't a newer push cancel a running deploy?**
+Ans: `cancel-in-progress` is only true for pull requests. On `main`, cancelling could kill a migration halfway and leave the database marked dirty, so the next run waits.
+
+**Q: How do you know which version is running?**
+Ans: CI compiles the commit SHA into the binary with `-ldflags "-X main.version=<sha>"`, and `/health` returns it.
+
+**⭐ Q: Vertical vs horizontal scaling?**
+Ans: **Vertical** is a bigger machine: simple, but it has a ceiling and is still a single point of failure. **Horizontal** is more machines behind a load balancer: more capacity and it survives losing one, but the app must be stateless. I'd scale the API horizontally, and Postgres vertically first, because spreading writes over several databases is much harder.
+
+**⭐ Q: What makes your API stateless, and why does it matter?**
+Ans: It keeps nothing between requests that another copy would need: links and clicks are in Postgres, the cache and rate-limit buckets in Redis. Any instance can serve any request, so instances can be added, replaced or moved. I used this for real: I moved the API to another region by starting a new one, with no data to copy.
+*Follow-up:* "Is anything held in memory?" → Yes, the click buffer. On a normal shutdown it's drained, but a crash loses the clicks still in it. Moving clicks to a durable queue fixes that (Week 9).
+*Follow-up:* "What if the rate limiter were in memory?" → With N instances, each client would get N times the limit. That's why the buckets are in Redis.
+
+**⭐ Q: What does a load balancer do?**
+Ans: It spreads requests over healthy instances and stops sending traffic to any that fail the health check. It usually terminates TLS too. Common strategies: **round robin** (in turn), **least connections** (better when request times vary) and **hash by IP or key** (the same client reaches the same instance). Snip needs no sticky sessions, because it's stateless.
+
+**Q: Should the health check also test the database?**
+Ans: Usually not for the check that restarts instances (**liveness**): if the database has a brief outage, every instance would fail and be restarted, which makes it worse. A separate **readiness** check can include dependencies, to decide whether to send traffic. Snip's `/health` only checks that the process answers, and the database is checked at startup.
+
+**Q: What are the limits of your setup, and what would you change for real traffic?**
+Ans: It runs on free tiers with one instance. Render and Neon sleep when idle, so the first visitor after a quiet period waits for a cold start. For production I'd pay for at least two always-on instances behind the load balancer and an always-on database, keep the architecture the same, and add metrics and alerts.
